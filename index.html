@@ -1282,6 +1282,7 @@ const S = {
   tickets:      [],
   ticketRevision: 0,
   owner:        null,
+  accountRevision: 0,
   draftsByOwner: new Map(),
   clientCache:  {},
   siteCache:    {},
@@ -1335,8 +1336,8 @@ function workOwner(cfg = S.config) {
   return agent ? JSON.stringify([cfg.tenant, cfg.resourceServer, String(agent)]) : null;
 }
 
-function workKey(base) {
-  return S.owner && base + ':' + S.owner;
+function workKey(base, owner = S.owner) {
+  return owner && base + ':' + owner;
 }
 
 // One active job per owner. Notes and photos change its revision, not its interval.
@@ -1404,20 +1405,20 @@ function saveActiveJob() {
 }
 
 // A logged note can outlive both the daily log and the single active job.
-function fieldNoteKey(ticketId) {
-  const scope = S.owner || JSON.stringify([S.config.tenant, S.config.resourceServer, S.config.agentId]);
+function fieldNoteKey(ticketId, owner = S.owner) {
+  const scope = owner || JSON.stringify([S.config.tenant, S.config.resourceServer, S.config.agentId]);
   return SK.FIELD_NOTES + ':' + scope + ':' + ticketId;
 }
 
-function pendingNotes(ticketId) {
-  const key = fieldNoteKey(ticketId);
-  if (!S.owner) return S.tabNotes.get(key) || [];
+function pendingNotes(ticketId, owner = S.owner) {
+  const key = fieldNoteKey(ticketId, owner);
+  if (!owner) return S.tabNotes.get(key) || [];
   return JSON.parse(localStorage.getItem(key)) || [];
 }
 
-function savePendingNotes(ticketId, notes) {
-  const key = fieldNoteKey(ticketId);
-  if (!S.owner) {
+function savePendingNotes(ticketId, notes, owner = S.owner) {
+  const key = fieldNoteKey(ticketId, owner);
+  if (!owner) {
     S.tabNotes.set(key, notes);
     return;
   }
@@ -1460,11 +1461,12 @@ function logFieldNote(ticketId, text) {
   return true;
 }
 
-function acknowledgeNotes(ticketId, entries) {
+function acknowledgeNotes({ ticketId, owner }, entries) {
   const sent = new Set(entries.filter(e => e.id).map(e => e.id));
   if (!sent.size) return true;
   try {
-    savePendingNotes(ticketId, pendingNotes(ticketId).filter(e => !sent.has(e.id)));
+    const remaining = pendingNotes(ticketId, owner).filter(e => !sent.has(e.id));
+    savePendingNotes(ticketId, remaining, owner);
     return true;
   } catch { return false; }
 }
@@ -1483,19 +1485,18 @@ function acknowledgeJob(submitted) {
   return false;
 }
 
-function loadTodayLog() {
-  if (!S.owner || localStorage.getItem(workKey(SK.TODAY_DATE)) !== new Date().toDateString()) return [];
-  return JSON.parse(localStorage.getItem(workKey(SK.TODAY_LOG))) || [];
+function loadTodayLog(owner = S.owner) {
+  if (!owner || localStorage.getItem(workKey(SK.TODAY_DATE, owner)) !== new Date().toDateString()) return [];
+  return JSON.parse(localStorage.getItem(workKey(SK.TODAY_LOG, owner))) || [];
 }
 
-function saveTodayLog() {
-  if (!S.owner) return;
-  localStorage.setItem(workKey(SK.TODAY_LOG), JSON.stringify(S.todayLog));
-  localStorage.setItem(workKey(SK.TODAY_DATE), new Date().toDateString());
+function saveTodayLog(owner, log) {
+  localStorage.setItem(workKey(SK.TODAY_LOG, owner), JSON.stringify(log));
+  localStorage.setItem(workKey(SK.TODAY_DATE, owner), new Date().toDateString());
 }
 
 function restoreWork() {
-  resetAccountSheet();
+  resetAccountUI();
   stopTimer();
   S.owner = workOwner();
   const drafts = S.draftsByOwner.get(S.owner);
@@ -1930,26 +1931,36 @@ function addJobLog(type, text) {
   saveActiveJob();
 }
 
-function addTodayEntry(type, text, ticketId, mins) {
-  if (S.owner) S.todayLog = loadTodayLog();
-  S.todayLog.push({ ts: new Date().toISOString(), type, text, ticketId, mins });
-  saveTodayLog();
-  if (S.currentTab === 'activity') renderTodayActivity();
+function addTodayEntry(type, text, ticketId, mins, source = S) {
+  const log = source.owner ? loadTodayLog(source.owner) : S.todayLog;
+  log.push({ ts: new Date().toISOString(), type, text, ticketId, mins });
+  // A switch back can reuse the same owner's log, but not the previous UI.
+  if (source.owner === S.owner) S.todayLog = log;
+  if (source.owner) saveTodayLog(source.owner, log);
+  if (isCurrentAccount(source) && S.currentTab === 'activity') renderTodayActivity();
 }
 
-function canShowPostResult(owner) {
-  return owner === S.owner && !document.getElementById('screen-app').classList.contains('hidden');
+// Persist for the original owner. Only update the UI for the same visit to
+// that account, even when both agent IDs are unknown or the user switches back.
+function postContext(ticketId) {
+  return { owner: S.owner, accountRevision: S.accountRevision, ticketId };
+}
+
+function isCurrentAccount(source) {
+  return source.accountRevision === S.accountRevision;
 }
 
 // Once Halo accepts time, a local failure must never invite another POST.
-function recordPostedTime({ owner, ticketId, minutes }, finished = false, saved = true) {
+function recordPostedTime(submitted, saved, sentNotes = null) {
+  if (!submitted.owner && !isCurrentAccount(submitted)) return;
+  const { ticketId, minutes } = submitted;
+  const finished = sentNotes !== null;
+  if (finished && !acknowledgeNotes(submitted, sentNotes)) saved = false;
   const label = finished ? 'Job finished & logged' : 'Time entry posted';
   const duration = formatDuration(minutes);
-  if (owner === S.owner) {
-    try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes); }
-    catch { saved = false; }
-  }
-  if (!canShowPostResult(owner)) return;
+  try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes, submitted); }
+  catch { saved = false; }
+  if (!isCurrentAccount(submitted)) return;
   const message = `Time entry posted for #${ticketId}`;
   if (saved) showToast(finished ? message : `${message}: ${duration}`, 'success');
   else showToast(message + '. Local records may be out of date. Do not repost.', 'warning');
@@ -2067,7 +2078,7 @@ function removePhoto(idx) {
 // UI — SCREENS & TABS
 // ─────────────────────────────────────────────────────────
 function showScreen(name) {
-  if (name !== 'app') resetAccountSheet();
+  if (name !== 'app') resetAccountUI();
   ['config', 'auth', 'app'].forEach(n => {
     const el = document.getElementById(`screen-${n}`);
     if (el) el.classList.toggle('hidden', n !== name);
@@ -2474,11 +2485,11 @@ async function postTimeFromForm(ticket, autofill) {
   const revision = S.detailRevision;
   const sheetRevision = S.sheetRevision;
   const canShowDiagnostics = () => revision === S.detailRevision && sheetRevision === S.sheetRevision;
-  const owner = S.owner;
   const form = readTimeForm(autofill);
   if (!form) return;
 
   const { tracked, minutes, startDatetime, note } = form;
+  const submitted = { ...postContext(ticket.id), minutes };
   const btn = document.getElementById('btn-post-time');
   if (tracked) S.finishingJob = tracked.job;
   btn.disabled = true;
@@ -2487,7 +2498,7 @@ async function postTimeFromForm(ticket, autofill) {
   try {
     await postTimeEntry({ ticketId: ticket.id, minutes, startDatetime, note });
   } catch (err) {
-    if (!canShowPostResult(owner)) return;
+    if (!isCurrentAccount(submitted)) return;
     if (!canShowDiagnostics()) {
       showToast(`Failed to post time for #${ticket.id}: ${err.message}`, 'error');
       return;
@@ -2499,13 +2510,14 @@ async function postTimeFromForm(ticket, autofill) {
     }
     return;
   } finally {
-    if (tracked) S.finishingJob = null;
+    if (tracked?.job === S.finishingJob) S.finishingJob = null;
     btn.disabled = false;
     btn.textContent = 'Post to Halo';
   }
   // Manual posting does not send the field log. Keep it readable alongside the receipt.
   const saved = !tracked?.receipt || savePostedInterval(tracked.receipt, tracked.interval);
-  recordPostedTime({ owner, ticketId: ticket.id, minutes }, false, saved);
+  recordPostedTime(submitted, saved);
+  if (!isCurrentAccount(submitted)) return;
   if (tracked && tracked.job === S.activeJob) retireActiveJob();
   if (revision !== S.detailRevision) return;
   clearPostedTimeFields(form);
@@ -2811,11 +2823,11 @@ function openFinishSheet() {
 
 async function submitFinishLog(job, onMins, sentNotes, custom) {
   if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
-  const { sheetRevision, rejectedFinishNotes } = S;
+  const { sheetRevision } = S;
   const photosAtSubmit = new WeakSet(S.photos.get(job.ticketId));
   const submitted = {
-    owner: S.owner, key: workKey(SK.ACTIVE_JOB), revision: job.revision,
-    ticketId: job.ticketId, ...trackerEntry(job, onMins),
+    ...postContext(job.ticketId), ...trackerEntry(job, onMins),
+    key: workKey(SK.ACTIVE_JOB), revision: job.revision,
   };
   const note = document.getElementById('finish-note');
   const btn    = document.getElementById('btn-post-finish');
@@ -2829,8 +2841,8 @@ async function submitFinishLog(job, onMins, sentNotes, custom) {
     await postTimeEntry({ ticketId, minutes, startDatetime, note: note.value });
   } catch (err) {
     // Dismissal keeps retries available, but an account change discards them.
-    if (rejectedFinishNotes !== S.rejectedFinishNotes) return;
-    rejectedFinishNotes.set(job, custom);
+    if (!isCurrentAccount(submitted)) return;
+    S.rejectedFinishNotes.set(job, custom);
     note.readOnly = false;
     if (sheetRevision === S.sheetRevision && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
@@ -2842,13 +2854,11 @@ async function submitFinishLog(job, onMins, sentNotes, custom) {
     btn.textContent = 'Post Time Entry';
     return;
   } finally {
-    S.finishingJob = null;
+    if (S.finishingJob === job) S.finishingJob = null;
   }
   const saved = acknowledgeJob(submitted);
-  // A replaced summary or a later edit is still local. Never attach it to the next visit.
-  const notesSaved = submitted.owner === S.owner && acknowledgeNotes(job.ticketId, sentNotes);
-  recordPostedTime(submitted, true, saved && notesSaved);
-  if (submitted.owner !== S.owner || job !== S.activeJob || submitted.revision !== job.revision) return;
+  recordPostedTime(submitted, saved, sentNotes);
+  if (!isCurrentAccount(submitted) || job !== S.activeJob || submitted.revision !== job.revision) return;
   // The sheet can be dismissed and photos added or replaced while posting.
   const remaining = (S.photos.get(job.ticketId) || []).filter(photo => !photosAtSubmit.has(photo));
   if (remaining.length) S.photos.set(job.ticketId, remaining);
@@ -2896,11 +2906,16 @@ function hideSheet() {
   document.getElementById('sheet-body').replaceChildren();
 }
 
-// The sheet and backdrop live outside the app screen.
-function resetAccountSheet() {
+// The sheet, backdrop and notices live outside the app screen.
+function resetAccountUI() {
+  S.accountRevision++;
+  S.finishingJob = null;
   S.sheetRevision++;
   S.rejectedFinishNotes = new WeakMap();
   hideSheet();
+  if (!document.getElementById('screen-app').classList.contains('hidden')) {
+    document.getElementById('toast-zone').replaceChildren();
+  }
 }
 
 // ─────────────────────────────────────────────────────────

@@ -984,18 +984,92 @@ test.describe('Saved work and acknowledgments', () => {
     });
   }
 
-  test('a late Finish success records the receipt without showing the ticket after sign-out', async ({ page }) => {
+  for (const [scenario, agentId, status, switchBack] of [
+    ['known owner', 37, 200],
+    ['return to the original owner', 37, 200, true],
+    ['unresolved owner', null, 200],
+    ['unresolved owner and rejection', null, 400],
+  ]) {
+    test(`late manual reply after switching tenants: ${scenario}`, async ({ context }) => {
+      const page = await openSession(context, { agentId });
+      const posts = capturePosts(page);
+      let pending;
+      await page.route('https://api.test/Actions', route => { pending = route; });
+      await page.click('.ticket-card[data-ticket-id="101"]');
+      await page.fill('#te-start', '09:00');
+      await page.fill('#te-end', '09:15');
+      await page.fill('#te-note', 'Submitted');
+      const button = await page.locator('#btn-post-time').elementHandle();
+      await button.click();
+      await expect.poll(() => !!pending).toBe(true);
+      await page.click('#btn-back');
+      await page.click('.nav-btn[data-tab="settings"]');
+      for (const tenant of switchBack ? ['other', 'testco'] : ['other']) {
+        await page.fill('#set-tenant', tenant);
+        await page.press('#btn-save-settings', 'Enter');
+        await expect(page.locator('#badge-label')).toHaveText(tenant);
+      }
+      await page.click('.nav-btn[data-tab="activity"]');
+      await pending.fulfill(status === 200 ? { json: [{ ticket_id: 101 }] } : { status, body: 'Rejected' });
+      await expect.poll(() => button.evaluate(btn => btn.disabled)).toBe(false);
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 15, note: 'Submitted' })]]);
+      expect.soft(await page.locator('#toast-zone').innerText()).not.toMatch(/#101|Rejected/);
+      expect.soft(await page.locator('#today-log').innerText()).not.toContain('#101');
+      const logs = await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('fo_today')));
+      expect(logs).toEqual(agentId ? [MOCK_TODAY] : []);
+      if (agentId) {
+        if (switchBack) await page.click('.nav-btn[data-tab="dashboard"]');
+        else await page.reload();
+        await page.click('.nav-btn[data-tab="activity"]');
+        await expect(page.locator('#today-log .act-text')).toHaveText(['Time entry posted — #101 (15 min)']);
+      }
+    });
+  }
+
+  test('sign-out clears a visible rejection notice immediately', async ({ page }) => {
     await seedActiveJob(page);
     await page.goto('/');
+    await page.click('.nav-btn[data-tab="settings"]');
+    const pending = await holdFinish(page);
+    await pending.fulfill({ status: 400, body: 'Rejected' });
+    await expect(page.locator('.toast-error')).toContainText('#101');
+    page.once('dialog', dialog => dialog.accept());
+    await page.press('#btn-sign-out', 'Enter');
+    await expect(page.locator('#screen-auth')).toBeVisible();
+    expect(await page.locator('#toast-zone').innerText()).not.toContain('#101');
+  });
+
+  test('a late Finish success records the receipt without showing the ticket after sign-out', async ({ page, context }) => {
+    const posts = capturePosts(context);
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#field-note-text', 'Submitted note');
+    await page.click('#btn-log-note');
+    await page.click('#btn-back');
     await page.click('.nav-btn[data-tab="settings"]');
     const pending = await holdFinish(page);
     page.once('dialog', dialog => dialog.accept());
     await page.press('#btn-sign-out', 'Enter');
     await expect(page.locator('#screen-auth')).toBeVisible();
+    const other = await openSession(context);
+    await other.click('.ticket-card[data-ticket-id="101"]');
+    await other.fill('#field-note-text', 'Newer work');
+    await other.click('#btn-log-note');
     await pending.fulfill({ json: [{ ticket_id: 101 }] });
     await expect.poll(() => page.evaluate(key => JSON.parse(localStorage.getItem(key)), MOCK_RECEIPTS)).toHaveLength(1);
     expect(await page.locator('#toast-zone').innerText()).not.toContain('#101');
     await expect(page.locator('#sheet-body')).toBeEmpty();
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Submitted note' })]]);
+    await other.reload();
+    await other.click('.nav-btn[data-tab="activity"]');
+    expect.soft(await other.locator('#today-log .act-text').allTextContents()).toEqual([
+      'Job finished & logged — #101 (15 min)', 'Newer work', 'Submitted note',
+    ]);
+    await other.click('.nav-btn[data-tab="dashboard"]');
+    await checkOut(other, 102);
+    await other.click('.ticket-card[data-ticket-id="101"]');
+    await expect(other.locator('#detail-activity-log .act-text')).toHaveText(['Newer work']);
   });
 
   test('a previous close timer cannot hide a reopened Finish sheet', async ({ page }) => {
