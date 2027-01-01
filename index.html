@@ -2792,6 +2792,7 @@ function openFinishSheet() {
 
 async function submitFinishLog(job, onMins, sentNotes) {
   if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
+  const photosAtSubmit = new WeakSet(S.photos.get(job.ticketId));
   const submitted = {
     owner: S.owner, key: workKey(SK.ACTIVE_JOB), revision: job.revision,
     ticketId: job.ticketId, ...trackerEntry(job, onMins),
@@ -2825,7 +2826,10 @@ async function submitFinishLog(job, onMins, sentNotes) {
   const notesSaved = submitted.owner === S.owner && acknowledgeNotes(job.ticketId, sentNotes);
   recordPostedTime(submitted, true, saved && notesSaved);
   if (submitted.owner !== S.owner || job !== S.activeJob || submitted.revision !== job.revision) return;
-  S.photos.delete(job.ticketId);
+  // The sheet can be dismissed and photos added or replaced while posting.
+  const remaining = (S.photos.get(job.ticketId) || []).filter(photo => !photosAtSubmit.has(photo));
+  if (remaining.length) S.photos.set(job.ticketId, remaining);
+  else S.photos.delete(job.ticketId);
   retireActiveJob();
   if (btn.closest('.bottom-sheet.open')) closeSheet();
 }

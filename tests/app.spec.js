@@ -592,6 +592,14 @@ test.describe('Saved work and acknowledgments', () => {
     return pending;
   }
 
+  async function attachPhoto(page, name) {
+    await page.setInputFiles('#photo-input', {
+      name, mimeType: 'image/png',
+      buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    });
+    await expect(page.getByAltText(name)).toBeVisible();
+  }
+
   for (const [flow, failures] of [
     ['manual', ['setItem']], ['finish', ['setItem']], ['finish', ['removeItem']],
     ['finish', ['removeItem', 'setItem']],
@@ -806,10 +814,7 @@ test.describe('Saved work and acknowledgments', () => {
     await seedActiveJob(page);
     await page.goto('/');
     await page.click('.ticket-card[data-ticket-id="101"]');
-    await page.setInputFiles('#photo-input', {
-      name: 'rack.png', mimeType: 'image/png',
-      buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
-    });
+    await attachPhoto(page, 'rack.png');
     await expect(page.locator('#photo-grid img')).toHaveCount(1);
     await page.press('#btn-autofill', 'Enter');
     await page.press('#btn-post-time', 'Enter');
@@ -830,6 +835,35 @@ test.describe('Saved work and acknowledgments', () => {
     await expect(page.locator('#photo-grid img')).toHaveAttribute('alt', 'rack.png');
     expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('data:image/');
   });
+
+  for (const change of ['add', 'replace']) {
+    test(`a delayed finish keeps a photo added while posting (${change})`, async ({ page }) => {
+      const posts = capturePosts(page);
+      await page.clock.setFixedTime(new Date(2025, 0, 1, 10, 30));
+      await seedActiveJob(page);
+      await page.goto('/');
+      await page.click('.ticket-card[data-ticket-id="101"]');
+      await attachPhoto(page, 'rack.png');
+      await page.click('#btn-back');
+      const pending = await holdFinish(page);
+      await page.click('#btn-cancel-sheet');
+      await page.click('.ticket-card[data-ticket-id="101"]');
+      const photos = page.locator('#photo-grid img');
+      if (change === 'replace') {
+        await page.getByRole('button', { name: 'Remove photo' }).click();
+        await expect(photos).toHaveCount(0);
+      }
+      // A replacement can have the same filename, bytes and timestamp.
+      const name = change === 'replace' ? 'rack.png' : 'later.png';
+      await attachPhoto(page, name);
+      await pending.fulfill({ json: [{ ticket_id: 101 }] });
+      await expect(page.locator('#job-banner')).toBeHidden();
+      await expect(photos).toHaveCount(1);
+      await expect(photos).toHaveAttribute('alt', name);
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 15 })]]);
+      expect(JSON.stringify(posts)).not.toContain('data:image/');
+    });
+  }
 
   test('a delayed finish protects the submitted note until the reply', async ({ page }) => {
     const posts = capturePosts(page);
@@ -969,10 +1003,7 @@ test.describe('Saved work and acknowledgments', () => {
       await other.click('.ticket-card[data-ticket-id="101"]');
       await expect(other.locator('#btn-log-note')).toBeVisible();
       if (edit === 'photo') {
-        await other.setInputFiles('#photo-input', {
-          name: 'edit.png', mimeType: 'image/png',
-          buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
-        });
+        await attachPhoto(other, 'edit.png');
       } else {
         await other.fill('#field-note-text', 'New work');
         await other.click('#btn-log-note');
