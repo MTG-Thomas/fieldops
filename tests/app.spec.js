@@ -280,6 +280,26 @@ test.describe('Field notes', () => {
     await expect(page.locator('#te-note')).toHaveValue('Time draft');
     await expect(page.locator('#field-note-text')).toHaveValue('Field draft');
   });
+
+  test('a dismissed finish cannot be submitted twice and can be retried after failure', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.click('#btn-cancel-sheet');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.click('#banner-btn');
+    await expect(page.locator('#btn-post-finish')).toBeHidden();
+    await expect(page.locator('.toast-info')).toContainText(/posting.*#101/i);
+    await pending.fulfill({ status: 400, body: 'Rejected' });
+    await expect(page.locator('.toast-error')).toContainText(/failed/i);
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#job-banner')).toBeHidden();
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -404,6 +424,55 @@ test.describe('Time entry', () => {
     await expect(page.locator('#te-start')).toHaveValue('11:00');
     await expect(page.locator('#te-end')).toHaveValue('12:00');
     await expect(page.locator('#te-note')).toHaveValue('New work');
+  });
+
+  for (const stage of ['denial', 'discovery']) {
+    test(`late ${stage} cannot change another ticket’s action type or tab`, async ({ page }) => {
+      let pending;
+      let discoveries = 0;
+      const denial = { status: 403, body: 'You do not have access' };
+      const permitted = { json: [{ id: 88, name: 'Only for 101' }] };
+      await page.route('https://api.test/Actions', route => {
+        if (stage === 'denial') pending = route;
+        else return route.fulfill(denial);
+      });
+      await page.route('https://api.test/Ticket/101/ActionTypes', route => {
+        discoveries++;
+        if (stage === 'discovery') pending = route;
+        else return route.fulfill(permitted);
+      });
+      await page.fill('#te-start', '09:00');
+      await page.fill('#te-end', '10:00');
+      const originalButton = await page.locator('#btn-post-time').elementHandle();
+      await originalButton.click();
+      await expect.poll(() => !!pending).toBe(true);
+      await page.click('#btn-back');
+      await page.locator('.ticket-card[data-ticket-id="102"]').click();
+      await page.fill('#te-note', 'For 102');
+      await pending.fulfill(stage === 'denial' ? denial : permitted);
+      // Wait for the original handler's finally block, even after the form was replaced.
+      await expect.poll(() => originalButton.evaluate(btn => btn.disabled)).toBe(false);
+      expect(await page.evaluate(() => JSON.parse(localStorage.fo_config).actionTypeId)).toBe(2);
+      expect(discoveries).toBe(stage === 'denial' ? 0 : 1);
+      await page.click('#btn-back');
+      await expect(page.locator('#tab-dashboard')).toBeVisible();
+    });
+  }
+
+  test('an access denial still discovers action types for the current ticket', async ({ page }) => {
+    await page.route('https://api.test/Actions', route =>
+      route.fulfill({ status: 403, body: 'You do not have access' })
+    );
+    await page.route('https://api.test/Ticket/101/ActionTypes', route =>
+      route.fulfill({ json: [{ id: 88, name: 'Only for 101' }] })
+    );
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.click('#btn-post-time');
+    await expect(page.locator('.toast-info')).toContainText('selected 88');
+    await page.click('#btn-back');
+    await expect(page.locator('#tab-settings')).toBeVisible();
+    await expect(page.locator('#set-action-type')).toHaveValue('88');
   });
 
   test('autofill populates times from a completed job', async ({ page }) => {
