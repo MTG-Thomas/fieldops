@@ -1267,6 +1267,8 @@ const SK = {
   AUTH:       'fo_auth',
   PKCE_V:     'fo_pkce_v',
   ACTIVE_JOB: 'fo_job',
+  FIELD_NOTES: 'fo_field_notes',
+  POSTED_JOBS: 'fo_posted_jobs',
   TODAY_LOG:  'fo_today',
   TODAY_DATE: 'fo_date',
 };
@@ -1278,15 +1280,22 @@ const S = {
   config:       null,   // { tenant, authServer, resourceServer, clientId, redirectUri, ticketFilter, actionTypeId }
   auth:         null,   // { access_token, refresh_token, expires_at, agent_id, agent_name }
   tickets:      [],
+  ticketRevision: 0,
+  owner:        null,
+  accountRevision: 0,
+  draftsByOwner: new Map(),
   clientCache:  {},
   siteCache:    {},
   activeJob:    null,   // { ticketId, ticketSummary, travelStart, travelEnd, onsiteStart, onsiteEnd, log[] }
   finishingJob: null,   // A pending submission outlives its dismissible sheet
+  rejectedFinishNotes: new WeakMap(), // In memory only, keyed by the active visit
   todayLog:     [],
-  photos:       [],     // [{ dataUrl, name, ts }]  — in-memory only
+  photos:       new Map(), // In-memory photo drafts by ticket
+  tabNotes:     new Map(), // Logged notes for a tab without a resolved owner
   currentTab:   'dashboard',
   currentTicket: null,
   detailRevision: 0,
+  sheetRevision: 0,
   fieldNoteDrafts: new Map(), // In memory only, keyed by ticket while switching jobs
   gpsPos:       null,
   gpsWatch:     null,
@@ -1321,33 +1330,185 @@ function clearAuth() {
   sessionStorage.removeItem(SK.PKCE_V);
 }
 
-function loadActiveJob() {
-  try { const r = localStorage.getItem(SK.ACTIVE_JOB); return r ? JSON.parse(r) : null; }
-  catch { return null; }
+// Only a resolved sign-in can own persisted work. Never claim unscoped legacy data.
+function workOwner(cfg = S.config) {
+  const agent = S.auth?.agent_id;
+  return agent ? JSON.stringify([cfg.tenant, cfg.resourceServer, String(agent)]) : null;
+}
+
+function workKey(base, owner = S.owner) {
+  return owner && base + ':' + owner;
+}
+
+// One active job per owner. Notes and photos change its revision, not its interval.
+function jobInterval(job) {
+  return JSON.stringify([job.ticketId, job.onsiteStart, job.onsiteEnd]);
+}
+
+// Both ways of posting a completed visit must bill the interval named by its receipt.
+function trackerEntry(job, minutes = minutesBetween(job.onsiteStart, job.onsiteEnd)) {
+  return {
+    receipt: workKey(SK.POSTED_JOBS), interval: jobInterval(job),
+    startDatetime: job.onsiteStart || job.travelStart || new Date().toISOString(),
+    minutes: Math.max(1, minutes),
+  };
+}
+
+function postedIntervals(key) {
+  return JSON.parse(localStorage.getItem(key)) || [];
+}
+
+function savePostedInterval(key, interval) {
+  // Keep recent successes across out-of-order responses. Retry a transient storage fault once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const recent = new Set([interval, ...postedIntervals(key)]);
+      localStorage.setItem(key, JSON.stringify([...recent].slice(0, 16)));
+      return true;
+    } catch { /* Fall back to this tab if shared storage stays unavailable. */ }
+  }
+  try { sessionStorage.setItem(key, interval); } catch { /* Warn after cleanup. */ }
+  return false;
+}
+
+function loadSavedWork() {
+  const key = workKey(SK.ACTIVE_JOB);
+  const job = key && JSON.parse(localStorage.getItem(key));
+  if (job) {
+    const receipt = workKey(SK.POSTED_JOBS);
+    const interval = jobInterval(job);
+    if (postedIntervals(receipt).includes(interval) || sessionStorage.getItem(receipt) === interval) {
+      return { activeJob: null, postedJob: job };
+    }
+  }
+  return { activeJob: job };
+}
+
+function sameJobRevision(saved, expected) {
+  if (!saved || !expected) return saved === expected;
+  return saved.revision && saved.revision === expected.revision && saved.ticketId === expected.ticketId;
+}
+
+function jobIsCurrent(job = S.activeJob) {
+  try {
+    if (job === S.activeJob && S.owner === workOwner() &&
+        (!S.owner || sameJobRevision(loadSavedWork().activeJob, job))) return true;
+  } catch { /* Cannot confirm which job is saved. */ }
+  showToast('Saved job changed or unavailable. Reload before continuing.', 'warning');
+  return false;
 }
 
 function saveActiveJob() {
-  if (S.activeJob) localStorage.setItem(SK.ACTIVE_JOB, JSON.stringify(S.activeJob));
-  else localStorage.removeItem(SK.ACTIVE_JOB);
+  if (!S.owner) return;
+  S.activeJob.revision = crypto.randomUUID();
+  localStorage.setItem(workKey(SK.ACTIVE_JOB), JSON.stringify(S.activeJob));
 }
 
-function loadTodayLog() {
+// A logged note can outlive both the daily log and the single active job.
+function fieldNoteKey(ticketId, owner = S.owner) {
+  const scope = owner || JSON.stringify([S.config.tenant, S.config.resourceServer, S.config.agentId]);
+  return SK.FIELD_NOTES + ':' + scope + ':' + ticketId;
+}
+
+function pendingNotes(ticketId, owner = S.owner) {
+  const key = fieldNoteKey(ticketId, owner);
+  if (!owner) return S.tabNotes.get(key) || [];
+  return JSON.parse(localStorage.getItem(key)) || [];
+}
+
+function savePendingNotes(ticketId, notes, owner = S.owner) {
+  const key = fieldNoteKey(ticketId, owner);
+  if (!owner) {
+    S.tabNotes.set(key, notes);
+    return;
+  }
+  if (notes.length) localStorage.setItem(key, JSON.stringify(notes));
+  else localStorage.removeItem(key);
+}
+
+// Earlier scoped jobs saved field notes only in the job log. Use a stable ID
+// across tabs without rewriting the shared job or changing its revision.
+function noteId(entry, index) {
+  return entry.id || entry.ts + ':' + index;
+}
+
+function restoreFieldNotes(job) {
+  const recovered = [];
+  job.log.forEach((entry, index) => {
+    if (entry.type !== 'note' || entry.id) return;
+    if (index === 0 && entry.text === `Job started for #${job.ticketId}`) return;
+    entry.id = noteId(entry, index);
+    recovered.push(entry);
+  });
+  if (!recovered.length) return;
+  const notes = pendingNotes(job.ticketId);
+  const known = new Set(notes.map(e => e.id));
+  const missing = recovered.filter(e => !known.has(e.id));
+  if (missing.length) savePendingNotes(job.ticketId, [...notes, ...missing]);
+}
+
+function logFieldNote(ticketId, text) {
+  const entry = { id: crypto.randomUUID(), ts: new Date().toISOString(), type: 'note', text };
   try {
-    const storedDate = localStorage.getItem(SK.TODAY_DATE);
-    const today = new Date().toDateString();
-    if (storedDate !== today) {
-      localStorage.setItem(SK.TODAY_DATE, today);
-      localStorage.removeItem(SK.TODAY_LOG);
-      return [];
-    }
-    const r = localStorage.getItem(SK.TODAY_LOG);
-    return r ? JSON.parse(r) : [];
-  } catch { return []; }
+    savePendingNotes(ticketId, [...pendingNotes(ticketId), entry]);
+  } catch {
+    showToast('Could not save the note. Keep this draft and try again.', 'warning');
+    return false;
+  }
+  S.activeJob.log.push(entry);
+  saveActiveJob();
+  addTodayEntry('note', text, ticketId);
+  return true;
 }
 
-function saveTodayLog() {
-  localStorage.setItem(SK.TODAY_LOG, JSON.stringify(S.todayLog));
-  localStorage.setItem(SK.TODAY_DATE, new Date().toDateString());
+function acknowledgeNotes({ ticketId, owner }, entries) {
+  const sent = new Set(entries.filter(e => e.id).map(e => e.id));
+  if (!sent.size) return true;
+  try {
+    const remaining = pendingNotes(ticketId, owner).filter(e => !sent.has(e.id));
+    savePendingNotes(ticketId, remaining, owner);
+    return true;
+  } catch { return false; }
+}
+
+function acknowledgeJob(submitted) {
+  const { key, receipt, interval } = submitted;
+  if (!key) return true;
+  const shared = savePostedInterval(receipt, interval);
+  try {
+    // Another tab may have appended activity or started a different interval.
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (!sameJobRevision(saved, submitted) || jobInterval(saved) !== interval) return false;
+    try { localStorage.removeItem(key); return shared; }
+    catch { localStorage.setItem(key, 'null'); }
+  } catch { /* Keep the job and warn about local storage. */ }
+  return false;
+}
+
+function loadTodayLog(owner = S.owner) {
+  if (!owner || localStorage.getItem(workKey(SK.TODAY_DATE, owner)) !== new Date().toDateString()) return [];
+  return JSON.parse(localStorage.getItem(workKey(SK.TODAY_LOG, owner))) || [];
+}
+
+function saveTodayLog(owner, log) {
+  localStorage.setItem(workKey(SK.TODAY_LOG, owner), JSON.stringify(log));
+  localStorage.setItem(workKey(SK.TODAY_DATE, owner), new Date().toDateString());
+}
+
+function restoreWork() {
+  resetAccountUI();
+  stopTimer();
+  S.owner = workOwner();
+  const drafts = S.draftsByOwner.get(S.owner);
+  S.fieldNoteDrafts = drafts?.notes || new Map();
+  S.photos = drafts?.photos || new Map();
+  try { S.activeJob = loadSavedWork().activeJob; }
+  catch { S.activeJob = null; }
+  try { if (S.activeJob) restoreFieldNotes(S.activeJob); }
+  catch { showToast('Could not save field notes separately. Keep a copy before posting.', 'warning'); }
+  try { S.todayLog = loadTodayLog(); }
+  catch { S.todayLog = []; }
+  updateActiveJobBanner();
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1546,8 +1707,12 @@ function signOut() {
   S.tickets = [];
   S.clientCache = {};
   S.siteCache   = {};
+  S.draftsByOwner.clear();
+  S.owner = null;
+  S.ticketRevision++;
   S.fieldNoteDrafts.clear();
-  S.photos  = [];
+  S.photos = new Map();
+  S.tabNotes.clear();
   updateConnectionBadge();
   showScreen('auth');
 }
@@ -1591,12 +1756,13 @@ async function apiRequest(path, options = {}) {
   }
 
   if (resp.status === 204) return null;
-  const contentType = resp.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) return resp.json();
+  const mediaType = (resp.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+  if (mediaType === 'application/json' || mediaType.endsWith('+json')) return resp.json();
   return resp.text();
 }
 
 async function loadTickets() {
+  const revision = ++S.ticketRevision;
   S.isLoading = true;
   renderTicketList();
 
@@ -1606,6 +1772,7 @@ async function loadTickets() {
     let url = '/Tickets?open_only=true&count=250';
 
     let tickets = await apiRequest(url);
+    if (revision !== S.ticketRevision) return;
     tickets = Array.isArray(tickets) ? tickets : (tickets?.tickets || []);
 
     if (filter === 'mine' && agentId)  tickets = tickets.filter(t => t.agent_id === agentId);
@@ -1616,6 +1783,7 @@ async function loadTickets() {
     S.tickets = tickets;
     updateConnectionBadge();
   } catch (err) {
+    if (revision !== S.ticketRevision) return;
     console.error('Ticket load error:', err);
     showToast('Failed to load tickets: ' + err.message, 'error');
     updateConnectionBadge(true);
@@ -1649,10 +1817,22 @@ async function postTimeEntry(entry) {
     actiontype_id: parseInt(S.config?.actionTypeId || '2', 10),
   };
   if (S.config?.actionOutcomeId) action.outcome_id = parseInt(S.config.actionOutcomeId, 10);
-  return apiRequest('/Actions', {
+  const result = await apiRequest('/Actions', {
     method: 'POST',
     body: JSON.stringify([action]),
   });
+  // Empty successes and ID-only responses are supported. Reject explicit contradictions.
+  if (typeof result === 'string' && /^\s*<(?:!doctype\s+html|html|head|body)\b/i.test(result)) {
+    throw new Error('Received HTML instead of a time entry. Check Halo before retrying.');
+  }
+  for (const row of Array.isArray(result) ? result : [result]) {
+    if (row?.error || row?.success === false || Object.keys(row?.errors ?? {}).length) {
+      throw new Error('Halo reported an error posting time.');
+    }
+    if (row?.ticket_id != null && String(row.ticket_id) !== String(entry.ticketId)) {
+      throw new Error('Response was for a different ticket. Check Halo before retrying.');
+    }
+  }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1670,12 +1850,13 @@ function jobPhase() {
 }
 
 function startJob(ticket) {
-  if (warnIfFinishing()) return false;
+  if (warnIfFinishing() || !jobIsCurrent()) return false;
   if (S.activeJob && S.activeJob.ticketId !== ticket.id) {
     showToast(`Finish job #${S.activeJob.ticketId} before logging work on #${ticket.id}.`, 'warning');
     return false;
   }
   if (!S.activeJob) {
+    if (!S.owner) showToast('Agent ID unavailable. This job will only stay in this tab.', 'warning');
     S.activeJob = {
       ticketId:      ticket.id,
       ticketSummary: ticket.summary,
@@ -1750,10 +1931,40 @@ function addJobLog(type, text) {
   saveActiveJob();
 }
 
-function addTodayEntry(type, text, ticketId, mins) {
-  S.todayLog.push({ ts: new Date().toISOString(), type, text, ticketId, mins });
-  saveTodayLog();
-  if (S.currentTab === 'activity') renderTodayActivity();
+function addTodayEntry(type, text, ticketId, mins, source = S) {
+  const log = source.owner ? loadTodayLog(source.owner) : S.todayLog;
+  log.push({ ts: new Date().toISOString(), type, text, ticketId, mins });
+  // A switch back can reuse the same owner's log, but not the previous UI.
+  if (source.owner === S.owner) S.todayLog = log;
+  if (source.owner) saveTodayLog(source.owner, log);
+  if (isCurrentAccount(source) && S.currentTab === 'activity') renderTodayActivity();
+}
+
+// Persist for the original owner. Only update the UI for the same visit to
+// that account, even when both agent IDs are unknown or the user switches back.
+function postContext(ticketId) {
+  return { owner: S.owner, accountRevision: S.accountRevision, ticketId };
+}
+
+function isCurrentAccount(source) {
+  return source.accountRevision === S.accountRevision;
+}
+
+// Once Halo accepts time, a local failure must never invite another POST.
+function recordPostedTime(submitted, receiptSaved, sentNotes = null) {
+  if (!submitted.owner && !isCurrentAccount(submitted)) return;
+  const { ticketId, minutes } = submitted;
+  const finished = sentNotes !== null;
+  const notesSaved = !finished || acknowledgeNotes(submitted, sentNotes);
+  const label = finished ? 'Job finished & logged' : 'Time entry posted';
+  const duration = formatDuration(minutes);
+  let activitySaved = true;
+  try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes, submitted); }
+  catch { activitySaved = false; }
+  if (!isCurrentAccount(submitted)) return;
+  const message = `Time entry posted for #${ticketId}`;
+  if (receiptSaved && notesSaved && activitySaved) showToast(finished ? message : `${message}: ${duration}`, 'success');
+  else showToast(message + '. Local records may be out of date. Do not repost.', 'warning');
 }
 
 function minutesBetween(a, b) {
@@ -1834,25 +2045,33 @@ function setGPSStatus(txt) {
 // PHOTOS
 // ─────────────────────────────────────────────────────────
 function addPhoto(file) {
-  if (!file || !file.type.startsWith('image/')) return;
+  const ticketId = S.currentTicket?.id;
+  if (!ticketId || !file || !file.type.startsWith('image/')) return;
   const MAX_PHOTO_BYTES = 10 * 1024 * 1024; // 10 MB
   if (file.size > MAX_PHOTO_BYTES) {
     showToast(`Photo too large — max 10 MB (got ${(file.size / 1024 / 1024).toFixed(1)} MB)`, 'error');
     return;
   }
   const reader = new FileReader();
+  const photos = S.photos;
   reader.onload = e => {
-    S.photos.push({ dataUrl: e.target.result, name: file.name, ts: new Date().toISOString() });
-    addJobLog('photo', `Photo added: ${file.name}`);
-    addTodayEntry('photo', `Photo — #${S.activeJob?.ticketId || '?'}`, S.activeJob?.ticketId);
-    renderPhotos();
-    rerenderDetailActivity();
+    if (!photos.has(ticketId)) photos.set(ticketId, []);
+    photos.get(ticketId).push({ dataUrl: e.target.result, name: file.name, ts: new Date().toISOString() });
+    if (photos !== S.photos) return;
+    if (S.currentTicket?.id === ticketId) renderPhotos();
+    if (warnIfFinishing() || !jobIsCurrent()) return;
+    if (S.activeJob?.ticketId === ticketId) addJobLog('photo', `Photo added: ${file.name}`);
+    addTodayEntry('photo', `Photo — #${ticketId}`, ticketId);
+    if (S.currentTicket?.id === ticketId) rerenderDetailActivity();
   };
   reader.readAsDataURL(file);
 }
 
 function removePhoto(idx) {
-  S.photos.splice(idx, 1);
+  const ticketId = S.currentTicket.id;
+  const photos = S.photos.get(ticketId);
+  photos.splice(idx, 1);
+  if (!photos.length) S.photos.delete(ticketId);
   renderPhotos();
 }
 
@@ -1860,6 +2079,7 @@ function removePhoto(idx) {
 // UI — SCREENS & TABS
 // ─────────────────────────────────────────────────────────
 function showScreen(name) {
+  if (name !== 'app') resetAccountUI();
   ['config', 'auth', 'app'].forEach(n => {
     const el = document.getElementById(`screen-${n}`);
     if (el) el.classList.toggle('hidden', n !== name);
@@ -2209,9 +2429,7 @@ function bindDetailEvents(ticket, client, site) {
   });
   document.getElementById('btn-log-note')?.addEventListener('click', () => {
     const txt = fieldNote.value.trim();
-    if (!txt || !startJob(ticket)) return;
-    addJobLog('note', txt);
-    addTodayEntry('note', txt, ticket.id);
+    if (!txt || !startJob(ticket) || !logFieldNote(ticket.id, txt)) return;
     fieldNote.value = '';
     S.fieldNoteDrafts.delete(ticket.id);
     updateActiveJobBanner();
@@ -2219,116 +2437,158 @@ function bindDetailEvents(ticket, client, site) {
     showToast('Note logged', 'success');
   });
 
-  // Autofill time entry from tracker
+  // Keep the source of a completed visit with this form, including after another tab finishes it.
+  let autofill;
   document.getElementById('btn-autofill')?.addEventListener('click', () => {
     if (!S.activeJob || S.activeJob.ticketId !== ticket.id) { showToast('No tracker data for this ticket', 'warning'); return; }
+    if (!jobIsCurrent()) return;
     const j = S.activeJob;
-    const startTs = j.onsiteStart || j.travelStart;
-    const endTs   = j.onsiteEnd   || j.travelEnd;
-    if (startTs) document.getElementById('te-start').value = timeLocal(startTs);
-    if (endTs)   document.getElementById('te-end').value   = timeLocal(endTs);
-    if (startTs && endTs)  showToast('Time fields populated', 'info');
-    else if (startTs)      showToast('Start time filled — enter end time manually', 'info');
-    else                   showToast('No tracked time to fill', 'warning');
+    const start = timeLocal(j.onsiteStart || j.travelStart);
+    const end = timeLocal(j.onsiteEnd || j.travelEnd);
+    if (start) document.getElementById('te-start').value = start;
+    if (end) document.getElementById('te-end').value = end;
+    autofill = j.onsiteStart && j.onsiteEnd ? { job: j, start, end, ...trackerEntry(j) } : null;
+    if (start && end) showToast('Time fields populated', 'info');
+    else if (start) showToast('Start time filled — enter end time manually', 'info');
+    else showToast('No tracked time to fill', 'warning');
   });
 
   // Post time entry
-  document.getElementById('btn-post-time')?.addEventListener('click', () => postTimeFromForm(ticket));
+  document.getElementById('btn-post-time')?.addEventListener('click', () => postTimeFromForm(ticket, autofill));
 
   // Photo events (initial bind — renderPhotos() rebinds on each update)
   bindPhotoEvents();
 }
 
-async function postTimeFromForm(ticket) {
-  const revision = S.detailRevision;
+function readTimeForm(autofill) {
   const startVal = document.getElementById('te-start')?.value;
   const endVal   = document.getElementById('te-end')?.value;
   const note     = document.getElementById('te-note')?.value || '';
 
   if (!startVal || !endVal) { showToast('Please enter start and end times', 'warning'); return; }
 
+  const tracked = autofill?.start === startVal && autofill.end === endVal ? autofill : null;
+  if (tracked && (warnIfFinishing() || !jobIsCurrent(tracked.job))) return;
+
   const [sh, sm] = startVal.split(':').map(Number);
   const [eh, em] = endVal.split(':').map(Number);
-  const totalMins = (eh * 60 + em) - (sh * 60 + sm);
-  if (totalMins <= 0) { showToast('End time must be after start time', 'warning'); return; }
+  const formMins = (eh * 60 + em) - (sh * 60 + sm);
+  if (formMins <= 0) { showToast('End time must be after start time', 'warning'); return; }
 
-  const today  = new Date();
-  const startDt = new Date(today.getFullYear(), today.getMonth(), today.getDate(), sh, sm).toISOString();
+  const today = new Date();
+  const minutes = tracked?.minutes ?? formMins;
+  const startDatetime = tracked?.startDatetime ?? new Date(today.getFullYear(), today.getMonth(), today.getDate(), sh, sm).toISOString();
 
+  return { startVal, endVal, note, tracked, minutes, startDatetime };
+}
+
+async function postTimeFromForm(ticket, autofill) {
+  const revision = S.detailRevision;
+  const sheetRevision = S.sheetRevision;
+  const canShowDiagnostics = () => revision === S.detailRevision && sheetRevision === S.sheetRevision;
+  const form = readTimeForm(autofill);
+  if (!form) return;
+
+  const { tracked, minutes, startDatetime, note } = form;
+  const submitted = { ...postContext(ticket.id), minutes };
   const btn = document.getElementById('btn-post-time');
+  if (tracked) S.finishingJob = tracked.job;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
   try {
-    await postTimeEntry({ ticketId: ticket.id, minutes: totalMins, startDatetime: startDt, note });
-    addTodayEntry('note', `Time entry posted — #${ticket.id} (${formatDuration(totalMins)})`, ticket.id, totalMins);
-    showToast(`Time entry posted for #${ticket.id}: ${formatDuration(totalMins)}`, 'success');
-    if (revision !== S.detailRevision) return;
-    document.getElementById('te-start').value = '';
-    document.getElementById('te-end').value   = '';
-    document.getElementById('te-note').value  = '';
+    await postTimeEntry({ ticketId: ticket.id, minutes, startDatetime, note });
   } catch (err) {
-    if (revision !== S.detailRevision) {
+    if (!isCurrentAccount(submitted)) return;
+    if (!canShowDiagnostics()) {
       showToast(`Failed to post time for #${ticket.id}: ${err.message}`, 'error');
       return;
     }
     if (String(err.message).includes('You do not have access')) {
-      showToast('Posting failed: you do not have access to this Action. Discovering permitted Action Types for this ticket…', 'error');
-      try {
-        const permitted = await fetchPermittedActionTypes(ticket.id);
-        if (revision !== S.detailRevision) return;
-        if (permitted && permitted.length) {
-          populateActionTypeSelect('cfg', permitted);
-          populateActionTypeSelect('set', permitted);
-          const first = permitted[0];
-          const firstId = first?.id ?? first?.Id ?? first?.ActionTypeId ?? first?.action_type_id ?? first?.value ?? first?.key;
-          if (firstId) {
-            document.getElementById('cfg-action-type').value = String(firstId);
-            document.getElementById('set-action-type').value = String(firstId);
-            S.config = S.config || {};
-            S.config.actionTypeId = String(firstId);
-            saveConfig(S.config);
-            showToast(`Found ${permitted.length} permitted action types; selected ${firstId} in Settings`, 'info');
-          } else {
-            showToast(`Found ${permitted.length} permitted action types`, 'info');
-          }
-        } else {
-          showToast('Could not discover permitted Action Types for this ticket — showing diagnostics in Settings', 'warning');
-          const attempts = S.actionTypeDiscoveryAttempts || [];
-          let html = '<h2 class="sheet-title">Action Type Discovery Diagnostics</h2>';
-          if (!attempts.length) {
-            html += '<p>No endpoints returned usable data. Try "Load action types" in Settings or ask your HaloPSA admin to check API permissions.</p>';
-          } else {
-            html += '<div style="font-size:13px;max-height:360px;overflow:auto;margin-top:8px">';
-            for (const a of attempts) {
-              html += `<div style="margin-bottom:10px"><div style="font-weight:600">${esc(a.endpoint)}</div>`;
-              if (a.ok) {
-                const txt = esc(JSON.stringify(a.result, null, 2));
-                html += `<pre style="white-space:pre-wrap;background:var(--surface);border:1px solid var(--border);padding:8px;border-radius:6px">${txt.substring(0,2000)}</pre>`;
-              } else {
-                html += `<div style="color:var(--danger)">Error: ${esc(a.error)}</div>`;
-              }
-              html += '</div>';
-            }
-            html += '</div>';
-          }
-          document.getElementById('sheet-body').innerHTML = html + '<button id="btn-close-diagnostics" class="btn btn-ghost btn-full mt-8">Close</button>';
-          document.getElementById('btn-close-diagnostics')?.addEventListener('click', closeSheet);
-          openSheet();
-        }
-      } catch (e) {
-        if (revision !== S.detailRevision) return;
-        console.error('Could not load permitted action types:', e);
-        showToast('Error discovering permitted Action Types: ' + e.message, 'error');
-      }
-      switchTab('settings');
+      await discoverTimeActionTypes(ticket.id, canShowDiagnostics);
     } else {
       showToast('Failed to post: ' + err.message, 'error');
     }
+    return;
   } finally {
+    if (tracked?.job === S.finishingJob) S.finishingJob = null;
     btn.disabled = false;
     btn.textContent = 'Post to Halo';
   }
+  // Manual posting does not send the field log. Keep it readable alongside the receipt.
+  const saved = !tracked?.receipt || savePostedInterval(tracked.receipt, tracked.interval);
+  recordPostedTime(submitted, saved);
+  if (!isCurrentAccount(submitted)) return;
+  if (tracked && tracked.job === S.activeJob) retireActiveJob();
+  if (revision !== S.detailRevision) return;
+  clearPostedTimeFields(form);
+}
+
+function clearPostedTimeFields(form) {
+  const start = document.getElementById('te-start');
+  const end = document.getElementById('te-end');
+  const notes = document.getElementById('te-note');
+  if (start.value === form.startVal && end.value === form.endVal) {
+    start.value = end.value = '';
+    if (notes.value === form.note) notes.value = '';
+  }
+}
+
+async function discoverTimeActionTypes(ticketId, canShowDiagnostics) {
+  showToast('Posting failed: you do not have access to this Action. Discovering permitted Action Types for this ticket…', 'error');
+  try {
+    const permitted = await fetchPermittedActionTypes(ticketId);
+    if (!canShowDiagnostics()) return;
+    if (permitted?.length) selectPermittedActionType(permitted);
+    else showActionTypeDiagnostics();
+  } catch (e) {
+    if (!canShowDiagnostics()) return;
+    console.error('Could not load permitted action types:', e);
+    showToast('Error discovering permitted Action Types: ' + e.message, 'error');
+  }
+  switchTab('settings');
+}
+
+function selectPermittedActionType(permitted) {
+  populateActionTypeSelect('cfg', permitted);
+  populateActionTypeSelect('set', permitted);
+  const first = permitted[0];
+  const firstId = first?.id ?? first?.Id ?? first?.ActionTypeId ?? first?.action_type_id ?? first?.value ?? first?.key;
+  if (firstId) {
+    document.getElementById('cfg-action-type').value = String(firstId);
+    document.getElementById('set-action-type').value = String(firstId);
+    S.config = S.config || {};
+    S.config.actionTypeId = String(firstId);
+    saveConfig(S.config);
+    showToast(`Found ${permitted.length} permitted action types; selected ${firstId} in Settings`, 'info');
+  } else {
+    showToast(`Found ${permitted.length} permitted action types`, 'info');
+  }
+}
+
+function showActionTypeDiagnostics() {
+  showToast('Could not discover permitted Action Types for this ticket — showing diagnostics in Settings', 'warning');
+  const attempts = S.actionTypeDiscoveryAttempts || [];
+  let html = '<h2 class="sheet-title">Action Type Discovery Diagnostics</h2>';
+  if (!attempts.length) {
+    html += '<p>No endpoints returned usable data. Try "Load action types" in Settings or ask your HaloPSA admin to check API permissions.</p>';
+  } else {
+    html += '<div style="font-size:13px;max-height:360px;overflow:auto;margin-top:8px">';
+    for (const a of attempts) {
+      html += `<div style="margin-bottom:10px"><div style="font-weight:600">${esc(a.endpoint)}</div>`;
+      if (a.ok) {
+        const txt = esc(JSON.stringify(a.result, null, 2));
+        html += `<pre style="white-space:pre-wrap;background:var(--surface);border:1px solid var(--border);padding:8px;border-radius:6px">${txt.substring(0,2000)}</pre>`;
+      } else {
+        html += `<div style="color:var(--danger)">Error: ${esc(a.error)}</div>`;
+      }
+      html += '</div>';
+    }
+    html += '</div>';
+  }
+  document.getElementById('sheet-body').innerHTML = html + '<button id="btn-close-diagnostics" class="btn btn-ghost btn-full mt-8">Close</button>';
+  document.getElementById('btn-close-diagnostics')?.addEventListener('click', closeSheet);
+  openSheet();
 }
 
 function handleJobAction(action, ticket) {
@@ -2338,6 +2598,7 @@ function handleJobAction(action, ticket) {
       doStartTravel();
       break;
     case 'stopTravel':
+      if (!jobIsCurrent()) return;
       doStopTravel();
       break;
     case 'checkIn':
@@ -2345,6 +2606,7 @@ function handleJobAction(action, ticket) {
       doCheckIn();
       break;
     case 'checkOut':
+      if (!jobIsCurrent()) return;
       doCheckOut();
       break;
     case 'finishLog':
@@ -2368,12 +2630,23 @@ function refreshDetailJobActions() {
 // UI — JOB LOG & PHOTOS (within detail)
 // ─────────────────────────────────────────────────────────
 function renderJobLog() {
-  const job = S.activeJob;
-  if (!job?.log?.length || job.ticketId !== S.currentTicket?.id) {
+  // Later edits stay visible without making accepted time billable again.
+  const ticketId = S.currentTicket?.id;
+  let job = S.activeJob;
+  if (!job) {
+    try { job = loadSavedWork().postedJob; } catch { /* No saved activity available. */ }
+  }
+  const log = job?.ticketId === ticketId ? job?.log || [] : [];
+  let notes = [];
+  try {
+    const visible = new Set(log.map(noteId));
+    notes = pendingNotes(ticketId).filter(e => !visible.has(e.id));
+  } catch { /* The current job is still readable. */ }
+  if (!log.length && !notes.length) {
     return `<p style="color:var(--muted);font-size:13px">No activity yet</p>`;
   }
 
-  return job.log.map(e => `
+  return [...notes, ...log].map(e => `
     <div class="activity-entry">
       <div class="act-dot act-dot-${e.type}"></div>
       <span class="act-time">${fmtTimeShort(e.ts)}</span>
@@ -2387,7 +2660,7 @@ function rerenderDetailActivity() {
 }
 
 function renderPhotoGrid() {
-  const grid = S.photos.map((p, i) => `
+  const grid = (S.photos.get(S.currentTicket.id) || []).map((p, i) => `
     <div class="photo-thumb">
       <img src="${p.dataUrl}" alt="${esc(p.name)}" loading="lazy">
       <button class="photo-remove" data-idx="${i}" aria-label="Remove photo">✕</button>
@@ -2491,11 +2764,11 @@ function warnIfFinishing() {
 
 function openFinishSheet() {
   const j     = S.activeJob;
-  if (!j || warnIfFinishing()) return;
+  if (!j || warnIfFinishing() || !jobIsCurrent()) return;
   const onMins  = minutesBetween(j.onsiteStart, j.onsiteEnd || new Date().toISOString());
   const trMins  = minutesBetween(j.travelStart, j.travelEnd || (j.onsiteStart || new Date().toISOString()));
-  const photoC  = S.photos.length;
-  const noteC   = j.log.filter(e => e.type === 'note').length;
+  const photoC  = S.photos.get(j.ticketId)?.length || 0;
+  const notes   = j.log.filter(e => e.type === 'note');
 
   document.getElementById('sheet-body').innerHTML = `
     <h2 class="sheet-title">Finish &amp; Log</h2>
@@ -2521,7 +2794,7 @@ function openFinishSheet() {
     </div>
     <div class="summary-row">
       <span class="summary-key">Field notes</span>
-      <span class="summary-val">${noteC}</span>
+      <span class="summary-val">${notes.length}</span>
     </div>
     <div class="form-group" style="margin-top:16px">
       <label class="lbl" for="finish-note">Final note</label>
@@ -2531,45 +2804,48 @@ function openFinishSheet() {
     <button id="btn-cancel-sheet" class="btn btn-ghost btn-full mt-8">Cancel</button>
   `;
 
-  // Pre-populate from existing notes
-  const notes = j.log.filter(e => e.type === 'note').map(e => e.text).join('\n');
-  if (notes) document.getElementById('finish-note').value = notes;
-
-  document.getElementById('btn-post-finish').addEventListener('click', () => submitFinishLog(j, onMins));
+  // A rejected summary replaces only the notes that existed when it was written.
+  const retry = S.rejectedFinishNotes.get(j);
+  const texts = notes.map(e => e.text);
+  const original = texts.join('\n');
+  const suggested = retry ? [retry.text, ...texts.slice(retry.replaced)].filter(Boolean).join('\n') : original;
+  const field = document.getElementById('finish-note');
+  field.value = suggested;
+  document.getElementById('btn-post-finish').addEventListener('click', () => {
+    let custom = retry;
+    if (field.value === original) custom = null;
+    else if (field.value !== suggested) custom = { text: field.value, replaced: notes.length };
+    submitFinishLog(j, onMins, notes.slice(custom?.replaced ?? 0), custom);
+  });
   document.getElementById('btn-cancel-sheet').addEventListener('click', closeSheet);
 
   openSheet();
 }
 
-async function submitFinishLog(job, onMins) {
-  if (job !== S.activeJob || warnIfFinishing()) return;
-  const note   = document.getElementById('finish-note')?.value || '';
-  const startDt = job.onsiteStart || job.travelStart || new Date().toISOString();
+async function submitFinishLog(job, onMins, sentNotes, custom) {
+  if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
+  const { sheetRevision } = S;
+  const photosAtSubmit = new WeakSet(S.photos.get(job.ticketId));
+  const submitted = {
+    ...postContext(job.ticketId), ...trackerEntry(job, onMins),
+    key: workKey(SK.ACTIVE_JOB), revision: job.revision,
+  };
+  const note = document.getElementById('finish-note');
   const btn    = document.getElementById('btn-post-finish');
   S.finishingJob = job;
+  note.readOnly = true;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
   try {
-    await postTimeEntry({ ticketId: job.ticketId, minutes: Math.max(1, onMins), startDatetime: startDt, note });
-    addTodayEntry('note', `Job finished & logged — #${job.ticketId} (${formatDuration(onMins)})`, job.ticketId, onMins);
-    showToast(`Time entry posted for #${job.ticketId}`, 'success');
-    if (job !== S.activeJob) return;
-    S.activeJob = null;
-    saveActiveJob();
-    S.photos = [];
-    stopTimer();
-    updateActiveJobBanner();
-    renderTicketList();                            // refresh active-job indicator in list
-    // The user may have dismissed the sheet and started a different form.
-    if (S.currentTicket) {
-      refreshDetailJobActions();
-      rerenderDetailActivity();
-      renderPhotos();
-    }
-    if (btn.closest('.bottom-sheet.open')) closeSheet();
+    const { ticketId, minutes, startDatetime } = submitted;
+    await postTimeEntry({ ticketId, minutes, startDatetime, note: note.value });
   } catch (err) {
-    if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
+    // Dismissal keeps retries available, but an account change discards them.
+    if (!isCurrentAccount(submitted)) return;
+    S.rejectedFinishNotes.set(job, custom);
+    note.readOnly = false;
+    if (sheetRevision === S.sheetRevision && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
       switchTab('settings');
     } else {
@@ -2577,24 +2853,70 @@ async function submitFinishLog(job, onMins) {
     }
     btn.disabled = false;
     btn.textContent = 'Post Time Entry';
+    return;
   } finally {
-    S.finishingJob = null;
+    if (S.finishingJob === job) S.finishingJob = null;
+  }
+  const saved = acknowledgeJob(submitted);
+  recordPostedTime(submitted, saved, sentNotes);
+  if (!isCurrentAccount(submitted) || job !== S.activeJob || submitted.revision !== job.revision) return;
+  // The sheet can be dismissed and photos added or replaced while posting.
+  const remaining = (S.photos.get(job.ticketId) || []).filter(photo => !photosAtSubmit.has(photo));
+  if (remaining.length) S.photos.set(job.ticketId, remaining);
+  else S.photos.delete(job.ticketId);
+  retireActiveJob();
+  if (sheetRevision === S.sheetRevision) closeSheet();
+}
+
+function retireActiveJob() {
+  S.rejectedFinishNotes.delete(S.activeJob);
+  S.activeJob = null;
+  updateActiveJobBanner();
+  renderTicketList();
+  // The user may have dismissed the sheet and started a different form.
+  if (S.currentTicket) {
+    refreshDetailJobActions();
+    rerenderDetailActivity();
+    renderPhotos();
   }
 }
 
 function openSheet() {
+  const revision = ++S.sheetRevision;
+  const sheet = document.getElementById('bottom-sheet');
   document.getElementById('sheet-backdrop').classList.remove('hidden');
-  document.getElementById('bottom-sheet').classList.remove('hidden');
-  requestAnimationFrame(() => document.getElementById('bottom-sheet').classList.add('open'));
+  sheet.classList.remove('hidden');
+  requestAnimationFrame(() => {
+    if (revision === S.sheetRevision) sheet.classList.add('open');
+  });
 }
 
 function closeSheet() {
+  const revision = ++S.sheetRevision;
+  document.getElementById('bottom-sheet').classList.remove('open');
+  setTimeout(() => {
+    if (revision === S.sheetRevision) hideSheet();
+  }, 300);
+}
+
+function hideSheet() {
   const sheet = document.getElementById('bottom-sheet');
   sheet.classList.remove('open');
-  setTimeout(() => {
-    sheet.classList.add('hidden');
-    document.getElementById('sheet-backdrop').classList.add('hidden');
-  }, 300);
+  sheet.classList.add('hidden');
+  document.getElementById('sheet-backdrop').classList.add('hidden');
+  document.getElementById('sheet-body').replaceChildren();
+}
+
+// The sheet, backdrop and notices live outside the app screen.
+function resetAccountUI() {
+  S.accountRevision++;
+  S.finishingJob = null;
+  S.sheetRevision++;
+  S.rejectedFinishNotes = new WeakMap();
+  hideSheet();
+  if (!document.getElementById('screen-app').classList.contains('hidden')) {
+    document.getElementById('toast-zone').replaceChildren();
+  }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -2690,10 +3012,28 @@ function bindGlobalEvents() {
     // Preserve any existing advanced config (manual mappings, etc.)
     const cfg = Object.assign({}, S.config || {}, formCfg);
     cfg.actionTypeMap = (S.config && S.config.actionTypeMap) ? S.config.actionTypeMap : (cfg.actionTypeMap || {});
+    const changingOwner = workOwner(cfg) !== S.owner || (!S.owner &&
+      (cfg.tenant !== S.config.tenant || cfg.resourceServer !== S.config.resourceServer || cfg.agentId !== S.config.agentId));
+    if (changingOwner && warnIfFinishing()) return;
+    if (changingOwner && !S.owner && (S.activeJob || S.photos.size || S.fieldNoteDrafts.size)) {
+      showToast('Finish the job in this tab before changing tenants or agents.', 'warning');
+      return;
+    }
     saveConfig(cfg);
     S.config = cfg;
+    if (changingOwner) {
+      S.draftsByOwner.set(S.owner, { notes: S.fieldNoteDrafts, photos: S.photos });
+      hideTicketDetail();
+      S.ticketRevision++;
+      S.isLoading = false;
+      S.tickets = [];
+      S.clientCache = {};
+      S.siteCache = {};
+      restoreWork();
+      renderTicketList();
+    }
     try { renderActionTypeMappings(); } catch (e) {}
-    showToast('Settings saved', 'success');
+    showToast(changingOwner ? 'Settings saved. Refresh tickets for this account.' : 'Settings saved', 'success');
     updateConnectionBadge();
   });
 
@@ -2774,7 +3114,7 @@ function bindGlobalEvents() {
 
   // Warn before leaving if photos or an active job would be lost
   window.addEventListener('beforeunload', e => {
-    if (S.photos.length || S.activeJob) {
+    if (S.photos.size || S.activeJob) {
       e.preventDefault();
       return (e.returnValue = '');
     }
@@ -2838,8 +3178,6 @@ async function init() {
   // Load persisted state
   S.config    = loadConfig();
   S.auth      = loadAuth();
-  S.activeJob = loadActiveJob();
-  S.todayLog  = loadTodayLog();
 
   // Bind all event handlers
   bindGlobalEvents();
@@ -2900,12 +3238,8 @@ async function initApp() {
   showScreen('app');
   updateConnectionBadge();
 
-  // Restore active job banner + timer
-  if (S.activeJob) {
-    const phase = jobPhase();
-    updateActiveJobBanner();
-    if (phase === 'traveling' || phase === 'onsite') startTimer();
-  }
+  // Wait for sign-in (including the OAuth callback) before restoring any work.
+  restoreWork();
 
   // Auto-refresh token validity check (clear any existing interval first)
   if (S.tokenCheckIntervalId) clearInterval(S.tokenCheckIntervalId);

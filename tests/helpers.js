@@ -5,7 +5,7 @@
  * never touch the real HaloPSA instance.
  *
  * Storage layout (matches the app):
- *   localStorage  — fo_config, fo_job, fo_today, fo_date
+ *   localStorage  — fo_config, fo_job:<owner>, fo_posted_jobs:<owner>, fo_today:<owner>, fo_date:<owner>
  *   sessionStorage — fo_auth, fo_pkce_v
  */
 
@@ -22,6 +22,11 @@ const MOCK_CONFIG = {
   actionOutcomeId: null,
   actionTypeMap: {},
 };
+
+const MOCK_OWNER = JSON.stringify([MOCK_CONFIG.tenant, MOCK_CONFIG.resourceServer, String(MOCK_CONFIG.agentId)]);
+const MOCK_JOB = 'fo_job:' + MOCK_OWNER;
+const MOCK_RECEIPTS = 'fo_posted_jobs:' + MOCK_OWNER;
+const MOCK_TODAY = 'fo_today:' + MOCK_OWNER;
 
 const MOCK_TICKETS = [
   {
@@ -82,17 +87,17 @@ async function seedConfig(page) {
  * Seed config + valid auth token — app will show the main screen.
  * NOTE: auth lives in sessionStorage (not localStorage) per the app's design.
  */
-async function seedAuth(page) {
-  await page.addInitScript((cfg) => {
+async function seedAuth(page, { tenant = MOCK_CONFIG.tenant, agentId = 37 } = {}) {
+  await page.addInitScript(({ cfg, agentId }) => {
     localStorage.setItem('fo_config', JSON.stringify(cfg));
     sessionStorage.setItem('fo_auth', JSON.stringify({
       access_token: 'mock-token',
       refresh_token: null,
       expires_at: Date.now() + 3_600_000,
-      agent_id: 37,
+      agent_id: agentId,
       agent_name: 'Thomas',
     }));
-  }, MOCK_CONFIG);
+  }, { cfg: { ...MOCK_CONFIG, tenant }, agentId });
 }
 
 /**
@@ -100,11 +105,14 @@ async function seedAuth(page) {
  * Call this AFTER seedAuth() to add a job on top of existing auth state.
  * @param {import('@playwright/test').Page} page
  * @param {number} ticketId
+ * @param {boolean} legacy Seed old, unowned storage for upgrade tests.
  */
-async function seedActiveJob(page, ticketId = 101) {
-  await page.addInitScript((id) => {
+async function seedActiveJob(page, ticketId = 101, legacy = false) {
+  const key = legacy ? 'fo_job' : MOCK_JOB;
+  await page.addInitScript(({ id, key }) => {
     const now = Date.now();
     const job = {
+      revision: key === 'fo_job' ? undefined : 'fixture-revision',
       ticketId: id,
       ticketSummary: 'Server down at client site',
       travelStart:  new Date(now - 30 * 60_000).toISOString(),
@@ -114,8 +122,8 @@ async function seedActiveJob(page, ticketId = 101) {
       onsiteGPS:    null,
       log:          [],
     };
-    localStorage.setItem('fo_job', JSON.stringify(job));
-  }, ticketId);
+    localStorage.setItem(key, JSON.stringify(job));
+  }, { id: ticketId, key });
 }
 
 /**
@@ -148,7 +156,8 @@ async function mockHaloAPI(page, { tickets = MOCK_TICKETS } = {}) {
       return route.fulfill({ json: MOCK_SITE });
     }
     if (path === '/Actions' && route.request().method() === 'POST') {
-      return route.fulfill({ status: 200, json: [{ id: 999, ticket_id: 101 }] });
+      const [action] = route.request().postDataJSON();
+      return route.fulfill({ status: 200, json: [{ id: 999, ticket_id: action.ticket_id }] });
     }
 
     // All other endpoints (discovery probes, /Agent, /Me, etc.) → 404
@@ -157,6 +166,9 @@ async function mockHaloAPI(page, { tickets = MOCK_TICKETS } = {}) {
 }
 
 module.exports = {
+  MOCK_JOB,
+  MOCK_RECEIPTS,
+  MOCK_TODAY,
   MOCK_CONFIG,
   MOCK_TICKETS,
   MOCK_CLIENT,
