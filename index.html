@@ -1281,10 +1281,13 @@ const S = {
   clientCache:  {},
   siteCache:    {},
   activeJob:    null,   // { ticketId, ticketSummary, travelStart, travelEnd, onsiteStart, onsiteEnd, log[] }
+  finishingJob: null,   // A pending submission outlives its dismissible sheet
   todayLog:     [],
   photos:       [],     // [{ dataUrl, name, ts }]  — in-memory only
   currentTab:   'dashboard',
   currentTicket: null,
+  detailRevision: 0,
+  fieldNoteDrafts: new Map(), // In memory only, keyed by ticket while switching jobs
   gpsPos:       null,
   gpsWatch:     null,
   timerHandle:  null,
@@ -1543,6 +1546,7 @@ function signOut() {
   S.tickets = [];
   S.clientCache = {};
   S.siteCache   = {};
+  S.fieldNoteDrafts.clear();
   S.photos  = [];
   updateConnectionBadge();
   showScreen('auth');
@@ -1624,21 +1628,15 @@ async function loadTickets() {
 async function loadClientDetail(clientId) {
   if (!clientId) return null;
   if (S.clientCache[clientId]) return S.clientCache[clientId];
-  try {
-    const data = await apiRequest(`/Client/${clientId}`);
-    S.clientCache[clientId] = data;
-    return data;
-  } catch { return null; }
+  try { return await apiRequest(`/Client/${clientId}`); }
+  catch { return null; }
 }
 
 async function loadSiteDetail(siteId) {
   if (!siteId) return null;
   if (S.siteCache[siteId]) return S.siteCache[siteId];
-  try {
-    const data = await apiRequest(`/Site/${siteId}`);
-    S.siteCache[siteId] = data;
-    return data;
-  } catch { return null; }
+  try { return await apiRequest(`/Site/${siteId}`); }
+  catch { return null; }
 }
 
 async function postTimeEntry(entry) {
@@ -1672,8 +1670,9 @@ function jobPhase() {
 }
 
 function startJob(ticket) {
+  if (warnIfFinishing()) return false;
   if (S.activeJob && S.activeJob.ticketId !== ticket.id) {
-    showToast('Finish the current job before starting a new one.', 'warning');
+    showToast(`Finish job #${S.activeJob.ticketId} before logging work on #${ticket.id}.`, 'warning');
     return false;
   }
   if (!S.activeJob) {
@@ -1890,6 +1889,7 @@ function showTicketDetail(ticket) {
 }
 
 function hideTicketDetail() {
+  S.detailRevision++;
   document.getElementById('ticket-detail').classList.add('hidden');
   document.querySelector('.bottom-nav').classList.remove('hidden');
   stopGPS();
@@ -2001,6 +2001,7 @@ function renderTicketList() {
 // UI — TICKET DETAIL BODY
 // ─────────────────────────────────────────────────────────
 async function renderDetailBody(ticket) {
+  const revision = ++S.detailRevision;
   const body = document.getElementById('detail-body');
   body.innerHTML = `<p style="color:var(--muted);font-size:13px;padding:8px 0">Loading details…</p>`;
 
@@ -2009,6 +2010,10 @@ async function renderDetailBody(ticket) {
     loadSiteDetail(ticket.site_id),
   ]);
 
+  // Back or a newer render (even of the same ticket) supersedes this load.
+  if (revision !== S.detailRevision) return;
+  if (client) S.clientCache[ticket.client_id] = client;
+  if (site) S.siteCache[ticket.site_id] = site;
   body.innerHTML = buildDetailHTML(ticket, client, site);
   bindDetailEvents(ticket, client, site);
 }
@@ -2196,13 +2201,20 @@ function bindDetailEvents(ticket, client, site) {
   });
 
   // Log note
+  const fieldNote = document.getElementById('field-note-text');
+  fieldNote.value = S.fieldNoteDrafts.get(ticket.id) || '';
+  fieldNote.addEventListener('input', () => {
+    if (fieldNote.value) S.fieldNoteDrafts.set(ticket.id, fieldNote.value);
+    else S.fieldNoteDrafts.delete(ticket.id);
+  });
   document.getElementById('btn-log-note')?.addEventListener('click', () => {
-    const txt = document.getElementById('field-note-text')?.value?.trim();
-    if (!txt) return;
-    if (!S.activeJob) startJob(ticket);
+    const txt = fieldNote.value.trim();
+    if (!txt || !startJob(ticket)) return;
     addJobLog('note', txt);
     addTodayEntry('note', txt, ticket.id);
-    document.getElementById('field-note-text').value = '';
+    fieldNote.value = '';
+    S.fieldNoteDrafts.delete(ticket.id);
+    updateActiveJobBanner();
     rerenderDetailActivity();
     showToast('Note logged', 'success');
   });
@@ -2228,6 +2240,7 @@ function bindDetailEvents(ticket, client, site) {
 }
 
 async function postTimeFromForm(ticket) {
+  const revision = S.detailRevision;
   const startVal = document.getElementById('te-start')?.value;
   const endVal   = document.getElementById('te-end')?.value;
   const note     = document.getElementById('te-note')?.value || '';
@@ -2249,15 +2262,21 @@ async function postTimeFromForm(ticket) {
   try {
     await postTimeEntry({ ticketId: ticket.id, minutes: totalMins, startDatetime: startDt, note });
     addTodayEntry('note', `Time entry posted — #${ticket.id} (${formatDuration(totalMins)})`, ticket.id, totalMins);
-    showToast(`Time entry posted: ${formatDuration(totalMins)}`, 'success');
+    showToast(`Time entry posted for #${ticket.id}: ${formatDuration(totalMins)}`, 'success');
+    if (revision !== S.detailRevision) return;
     document.getElementById('te-start').value = '';
     document.getElementById('te-end').value   = '';
     document.getElementById('te-note').value  = '';
   } catch (err) {
+    if (revision !== S.detailRevision) {
+      showToast(`Failed to post time for #${ticket.id}: ${err.message}`, 'error');
+      return;
+    }
     if (String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Discovering permitted Action Types for this ticket…', 'error');
       try {
         const permitted = await fetchPermittedActionTypes(ticket.id);
+        if (revision !== S.detailRevision) return;
         if (permitted && permitted.length) {
           populateActionTypeSelect('cfg', permitted);
           populateActionTypeSelect('set', permitted);
@@ -2298,6 +2317,7 @@ async function postTimeFromForm(ticket) {
           openSheet();
         }
       } catch (e) {
+        if (revision !== S.detailRevision) return;
         console.error('Could not load permitted action types:', e);
         showToast('Error discovering permitted Action Types: ' + e.message, 'error');
       }
@@ -2331,9 +2351,13 @@ function handleJobAction(action, ticket) {
       openFinishSheet();
       return;
   }
-  // Refresh job action buttons in detail
+  refreshDetailJobActions();
+}
+
+function refreshDetailJobActions() {
+  const ticket = S.currentTicket;
   const container = document.getElementById('job-actions-container');
-  if (container) {
+  if (ticket && container) {
     const isActive = S.activeJob?.ticketId === ticket.id;
     const phase    = isActive ? jobPhase() : 'none';
     container.innerHTML = buildJobActionButtons(ticket, phase, isActive);
@@ -2344,10 +2368,12 @@ function handleJobAction(action, ticket) {
 // UI — JOB LOG & PHOTOS (within detail)
 // ─────────────────────────────────────────────────────────
 function renderJobLog() {
-  const log = S.activeJob?.log || [];
-  if (!log.length) return `<p style="color:var(--muted);font-size:13px">No activity yet</p>`;
+  const job = S.activeJob;
+  if (!job?.log?.length || job.ticketId !== S.currentTicket?.id) {
+    return `<p style="color:var(--muted);font-size:13px">No activity yet</p>`;
+  }
 
-  return log.map(e => `
+  return job.log.map(e => `
     <div class="activity-entry">
       <div class="act-dot act-dot-${e.type}"></div>
       <span class="act-time">${fmtTimeShort(e.ts)}</span>
@@ -2457,9 +2483,15 @@ function populateSettingsForm() {
 // ─────────────────────────────────────────────────────────
 // UI — FINISH & LOG BOTTOM SHEET
 // ─────────────────────────────────────────────────────────
+function warnIfFinishing() {
+  if (!S.finishingJob) return false;
+  showToast(`Posting time for #${S.finishingJob.ticketId}. Please wait.`, 'info');
+  return true;
+}
+
 function openFinishSheet() {
   const j     = S.activeJob;
-  if (!j) return;
+  if (!j || warnIfFinishing()) return;
   const onMins  = minutesBetween(j.onsiteStart, j.onsiteEnd || new Date().toISOString());
   const trMins  = minutesBetween(j.travelStart, j.travelEnd || (j.onsiteStart || new Date().toISOString()));
   const photoC  = S.photos.length;
@@ -2510,33 +2542,43 @@ function openFinishSheet() {
 }
 
 async function submitFinishLog(job, onMins) {
+  if (job !== S.activeJob || warnIfFinishing()) return;
   const note   = document.getElementById('finish-note')?.value || '';
   const startDt = job.onsiteStart || job.travelStart || new Date().toISOString();
   const btn    = document.getElementById('btn-post-finish');
+  S.finishingJob = job;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
   try {
     await postTimeEntry({ ticketId: job.ticketId, minutes: Math.max(1, onMins), startDatetime: startDt, note });
     addTodayEntry('note', `Job finished & logged — #${job.ticketId} (${formatDuration(onMins)})`, job.ticketId, onMins);
-    showToast('Time entry posted successfully!', 'success');
+    showToast(`Time entry posted for #${job.ticketId}`, 'success');
+    if (job !== S.activeJob) return;
     S.activeJob = null;
     saveActiveJob();
     S.photos = [];
     stopTimer();
     updateActiveJobBanner();
     renderTicketList();                            // refresh active-job indicator in list
-    if (S.currentTicket) renderDetailBody(S.currentTicket); // refresh stale job actions + photo grid
-    closeSheet();
+    // The user may have dismissed the sheet and started a different form.
+    if (S.currentTicket) {
+      refreshDetailJobActions();
+      rerenderDetailActivity();
+      renderPhotos();
+    }
+    if (btn.closest('.bottom-sheet.open')) closeSheet();
   } catch (err) {
-    if (String(err.message).includes('You do not have access')) {
+    if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
       switchTab('settings');
     } else {
-      showToast('Failed to post: ' + err.message, 'error');
+      showToast(`Failed to post time for #${job.ticketId}: ${err.message}`, 'error');
     }
     btn.disabled = false;
     btn.textContent = 'Post Time Entry';
+  } finally {
+    S.finishingJob = null;
   }
 }
 

@@ -145,6 +145,161 @@ test.describe('Ticket detail', () => {
     await expect(page.locator('#ticket-detail')).toBeHidden();
     await expect(page.locator('.bottom-nav')).toBeVisible();
   });
+
+  async function leaveWhileLoading(page) {
+    // Observe completion of the real render. Fulfilling a route alone doesn't
+    // guarantee that the page has consumed the response and run its handlers.
+    await page.evaluate(() => {
+      const render = window.renderDetailBody;
+      window.renderDetailBody = ticket => {
+        window.renderDetailBody = render;
+        window.firstRender = render(ticket);
+        return window.firstRender;
+      };
+    });
+    let delayed;
+    await page.route('https://api.test/Client/10', route => { delayed = route; }, { times: 1 });
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-back');
+    return async () => {
+      await delayed.fulfill({ json: { id: 10, name: 'Old client response' } });
+      await page.evaluate(() => window.firstRender);
+    };
+  }
+
+  test('late details cannot replace the next ticket or redirect its time entry', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await page.route('https://api.test/Client/11', route =>
+      route.fulfill({ json: { id: 11, name: 'Second client' } })
+    );
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#detail-body')).toContainText('Second client');
+    await finishFirst();
+
+    await expect(page.locator('#detail-tid')).toHaveText('#102');
+    expect.soft(await page.locator('#detail-body').innerText()).toContain('Second client');
+    await page.fill('#te-start', '10:00');
+    await page.fill('#te-end', '10:30');
+    const action = page.waitForRequest('https://api.test/Actions');
+    await page.click('#btn-post-time');
+    expect((await action).postDataJSON()[0]).toMatchObject({ ticket_id: 102, timetaken: 30 });
+  });
+
+  test('Back discards a late render while details are closed', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await finishFirst();
+    await expect(page.locator('#ticket-detail')).toBeHidden();
+    await expect(page.locator('#btn-post-time')).toHaveCount(0);
+  });
+
+  test('reopening the same ticket protects the new draft from the first load', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await page.fill('#te-note', 'New draft');
+    await finishFirst();
+    await expect(page.locator('#te-note')).toHaveValue('New draft');
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await expect(page.locator('#detail-body')).toContainText('Acme Corp');
+  });
+});
+
+test.describe('Field notes', () => {
+  test.beforeEach(async ({ page }) => {
+    await seedAuth(page);
+    await mockHaloAPI(page);
+  });
+
+  test('a first note starts its own job and subsequent notes stay with it', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    for (const note of ['First visit', 'Work complete']) {
+      await page.fill('#field-note-text', note);
+      await page.click('#btn-log-note');
+      await expect(page.locator('#field-note-text')).toHaveValue('');
+      await expect(page.locator('#detail-activity-log')).toContainText(note);
+    }
+    const job = await page.evaluate(() => JSON.parse(localStorage.fo_job));
+    expect(job.ticketId).toBe(102);
+    expect(job.log.slice(-2).map(entry => entry.text)).toEqual(['First visit', 'Work complete']);
+    const today = await page.evaluate(() => JSON.parse(localStorage.fo_today));
+    expect(today.map(entry => [entry.ticketId, entry.text])).toEqual([[102, 'First visit'], [102, 'Work complete']]);
+    await page.click('#btn-back');
+    await expect(page.locator('#job-banner')).toBeVisible();
+    await expect(page.locator('#banner-id')).toHaveText('#102');
+  });
+
+  test('a conflicting note stays out of the active job, Today and Finish & Log', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    await page.goto('/');
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await page.fill('#field-note-text', 'Existing work');
+    await page.click('#btn-log-note');
+    const logs = () => page.evaluate(() => [localStorage.fo_job, localStorage.fo_today]);
+    const before = await logs();
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#field-note-text', 'Draft for 102');
+    await page.click('#btn-log-note');
+
+    expect.soft(await logs()).toEqual(before);
+    expect.soft(await page.inputValue('#field-note-text')).toBe('Draft for 102');
+    expect.soft(await page.locator('#detail-activity-log').innerText()).toContain('No activity yet');
+    await expect.soft(page.locator('.toast-warning')).toContainText(/finish.*#101/i);
+    await page.click('#btn-back');
+    await page.click('#banner-btn');
+    expect.soft(await page.inputValue('#finish-note')).toBe('Existing work');
+    const action = page.waitForRequest('https://api.test/Actions');
+    await page.click('#btn-post-finish');
+    expect((await action).postDataJSON()[0]).toMatchObject({ ticket_id: 101, note: 'Existing work' });
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#field-note-text')).toHaveValue('Draft for 102');
+    await page.click('#btn-log-note');
+    await expect(page.locator('#detail-activity-log')).toContainText('Draft for 102');
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#field-note-text')).toHaveValue('');
+  });
+
+  test('finishing a job after leaving the sheet preserves the next ticket’s forms', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    let delayed;
+    await page.route('https://api.test/Actions', route => { delayed = route; });
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-cancel-sheet');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#te-note', 'Time draft');
+    await page.fill('#field-note-text', 'Field draft');
+    await delayed.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('#job-banner')).toBeHidden();
+    await expect(page.locator('#te-note')).toHaveValue('Time draft');
+    await expect(page.locator('#field-note-text')).toHaveValue('Field draft');
+  });
+
+  test('a dismissed finish cannot be submitted twice and can be retried after failure', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.click('#btn-cancel-sheet');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.click('#banner-btn');
+    await expect(page.locator('#btn-post-finish')).toBeHidden();
+    await expect(page.locator('.toast-info')).toContainText(/posting.*#101/i);
+    await pending.fulfill({ status: 400, body: 'Rejected' });
+    await expect(page.locator('.toast-error')).toContainText(/failed/i);
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#job-banner')).toBeHidden();
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -179,12 +334,16 @@ test.describe('Job flow', () => {
     await expect(page.locator('#banner-btn')).toContainText(/check out/i);
   });
 
-  test('Check Out transitions to done phase and shows Finish & Log', async ({ page }) => {
+  test('Check Out shows Finish & Log and posting resets the job controls', async ({ page }) => {
     await page.locator('[data-action="startTravel"]').first().click();
     await page.locator('#job-actions-container [data-action="stopTravel"]').click();
     await page.locator('#job-actions-container [data-action="checkIn"]').click();
     await page.locator('#job-actions-container [data-action="checkOut"]').click();
-    await expect(page.locator('#job-actions-container [data-action="finishLog"]')).toBeVisible();
+    await page.locator('#job-actions-container [data-action="finishLog"]').click();
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await expect(page.locator('#job-actions-container [data-action="startTravel"]')).toBeVisible();
+    await expect(page.locator('#detail-activity-log')).toContainText('No activity yet');
   });
 
   test('job events appear in the activity log', async ({ page }) => {
@@ -246,6 +405,74 @@ test.describe('Time entry', () => {
     await expect(page.locator('.toast')).toContainText(/posted/i);
     await expect(page.locator('#te-start')).toHaveValue('');
     await expect(page.locator('#te-end')).toHaveValue('');
+  });
+
+  test('a delayed post cannot clear the next ticket’s time form', async ({ page }) => {
+    let delayed;
+    await page.route('https://api.test/Actions', route => { delayed = route; });
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.click('#btn-post-time');
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#te-start', '11:00');
+    await page.fill('#te-end', '12:00');
+    await page.fill('#te-note', 'New work');
+    await delayed.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('.toast-success')).toContainText(/posted/i);
+    await expect(page.locator('#te-start')).toHaveValue('11:00');
+    await expect(page.locator('#te-end')).toHaveValue('12:00');
+    await expect(page.locator('#te-note')).toHaveValue('New work');
+  });
+
+  for (const stage of ['denial', 'discovery']) {
+    test(`late ${stage} cannot change another ticket’s action type or tab`, async ({ page }) => {
+      let pending;
+      let discoveries = 0;
+      const denial = { status: 403, body: 'You do not have access' };
+      const permitted = { json: [{ id: 88, name: 'Only for 101' }] };
+      await page.route('https://api.test/Actions', route => {
+        if (stage === 'denial') pending = route;
+        else return route.fulfill(denial);
+      });
+      await page.route('https://api.test/Ticket/101/ActionTypes', route => {
+        discoveries++;
+        if (stage === 'discovery') pending = route;
+        else return route.fulfill(permitted);
+      });
+      await page.fill('#te-start', '09:00');
+      await page.fill('#te-end', '10:00');
+      const originalButton = await page.locator('#btn-post-time').elementHandle();
+      await originalButton.click();
+      await expect.poll(() => !!pending).toBe(true);
+      await page.click('#btn-back');
+      await page.locator('.ticket-card[data-ticket-id="102"]').click();
+      await page.fill('#te-note', 'For 102');
+      await pending.fulfill(stage === 'denial' ? denial : permitted);
+      // Wait for the original handler's finally block, even after the form was replaced.
+      await expect.poll(() => originalButton.evaluate(btn => btn.disabled)).toBe(false);
+      expect(await page.evaluate(() => JSON.parse(localStorage.fo_config).actionTypeId)).toBe(2);
+      expect(discoveries).toBe(stage === 'denial' ? 0 : 1);
+      await page.click('#btn-back');
+      await expect(page.locator('#tab-dashboard')).toBeVisible();
+    });
+  }
+
+  test('an access denial still discovers action types for the current ticket', async ({ page }) => {
+    await page.route('https://api.test/Actions', route =>
+      route.fulfill({ status: 403, body: 'You do not have access' })
+    );
+    await page.route('https://api.test/Ticket/101/ActionTypes', route =>
+      route.fulfill({ json: [{ id: 88, name: 'Only for 101' }] })
+    );
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.click('#btn-post-time');
+    await expect(page.locator('.toast-info')).toContainText('selected 88');
+    await page.click('#btn-back');
+    await expect(page.locator('#tab-settings')).toBeVisible();
+    await expect(page.locator('#set-action-type')).toHaveValue('88');
   });
 
   test('autofill populates times from a completed job', async ({ page }) => {
