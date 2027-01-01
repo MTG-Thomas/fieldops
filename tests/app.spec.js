@@ -1,5 +1,8 @@
 const { test, expect } = require('@playwright/test');
 const {
+  MOCK_JOB,
+  MOCK_TODAY,
+  MOCK_TICKETS,
   seedConfig,
   seedAuth,
   seedActiveJob,
@@ -153,6 +156,161 @@ test.describe('Ticket detail', () => {
     await expect(page.locator('#ticket-detail')).toBeHidden();
     await expect(page.locator('.bottom-nav')).toBeVisible();
   });
+
+  async function leaveWhileLoading(page) {
+    // Observe completion of the real render. Fulfilling a route alone doesn't
+    // guarantee that the page has consumed the response and run its handlers.
+    await page.evaluate(() => {
+      const render = window.renderDetailBody;
+      window.renderDetailBody = ticket => {
+        window.renderDetailBody = render;
+        window.firstRender = render(ticket);
+        return window.firstRender;
+      };
+    });
+    let delayed;
+    await page.route('https://api.test/Client/10', route => { delayed = route; }, { times: 1 });
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-back');
+    return async () => {
+      await delayed.fulfill({ json: { id: 10, name: 'Old client response' } });
+      await page.evaluate(() => window.firstRender);
+    };
+  }
+
+  test('late details cannot replace the next ticket or redirect its time entry', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await page.route('https://api.test/Client/11', route =>
+      route.fulfill({ json: { id: 11, name: 'Second client' } })
+    );
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#detail-body')).toContainText('Second client');
+    await finishFirst();
+
+    await expect(page.locator('#detail-tid')).toHaveText('#102');
+    expect.soft(await page.locator('#detail-body').innerText()).toContain('Second client');
+    await page.fill('#te-start', '10:00');
+    await page.fill('#te-end', '10:30');
+    const action = page.waitForRequest('https://api.test/Actions');
+    await page.click('#btn-post-time');
+    expect((await action).postDataJSON()[0]).toMatchObject({ ticket_id: 102, timetaken: 30 });
+  });
+
+  test('Back discards a late render while details are closed', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await finishFirst();
+    await expect(page.locator('#ticket-detail')).toBeHidden();
+    await expect(page.locator('#btn-post-time')).toHaveCount(0);
+  });
+
+  test('reopening the same ticket protects the new draft from the first load', async ({ page }) => {
+    const finishFirst = await leaveWhileLoading(page);
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await page.fill('#te-note', 'New draft');
+    await finishFirst();
+    await expect(page.locator('#te-note')).toHaveValue('New draft');
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await expect(page.locator('#detail-body')).toContainText('Acme Corp');
+  });
+});
+
+test.describe('Field notes', () => {
+  test.beforeEach(async ({ page }) => {
+    await seedAuth(page);
+    await mockHaloAPI(page);
+  });
+
+  test('a first note starts its own job and subsequent notes stay with it', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    for (const note of ['First visit', 'Work complete']) {
+      await page.fill('#field-note-text', note);
+      await page.click('#btn-log-note');
+      await expect(page.locator('#field-note-text')).toHaveValue('');
+      await expect(page.locator('#detail-activity-log')).toContainText(note);
+    }
+    const job = await page.evaluate(key => JSON.parse(localStorage[key]), MOCK_JOB);
+    expect(job.ticketId).toBe(102);
+    expect(job.log.slice(-2).map(entry => entry.text)).toEqual(['First visit', 'Work complete']);
+    const today = await page.evaluate(key => JSON.parse(localStorage[key]), MOCK_TODAY);
+    expect(today.map(entry => [entry.ticketId, entry.text])).toEqual([[102, 'First visit'], [102, 'Work complete']]);
+    await page.click('#btn-back');
+    await expect(page.locator('#job-banner')).toBeVisible();
+    await expect(page.locator('#banner-id')).toHaveText('#102');
+  });
+
+  test('a conflicting note stays out of the active job, Today and Finish & Log', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    await page.goto('/');
+    await page.locator('.ticket-card[data-ticket-id="101"]').click();
+    await page.fill('#field-note-text', 'Existing work');
+    await page.click('#btn-log-note');
+    const logs = () => page.evaluate(keys => keys.map(key => localStorage[key]), [MOCK_JOB, MOCK_TODAY]);
+    const before = await logs();
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#field-note-text', 'Draft for 102');
+    await page.click('#btn-log-note');
+
+    expect.soft(await logs()).toEqual(before);
+    expect.soft(await page.inputValue('#field-note-text')).toBe('Draft for 102');
+    expect.soft(await page.locator('#detail-activity-log').innerText()).toContain('No activity yet');
+    await expect.soft(page.locator('.toast-warning')).toContainText(/finish.*#101/i);
+    await page.click('#btn-back');
+    await page.click('#banner-btn');
+    expect.soft(await page.inputValue('#finish-note')).toBe('Existing work');
+    const action = page.waitForRequest('https://api.test/Actions');
+    await page.click('#btn-post-finish');
+    expect((await action).postDataJSON()[0]).toMatchObject({ ticket_id: 101, note: 'Existing work' });
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#field-note-text')).toHaveValue('Draft for 102');
+    await page.click('#btn-log-note');
+    await expect(page.locator('#detail-activity-log')).toContainText('Draft for 102');
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await expect(page.locator('#field-note-text')).toHaveValue('');
+  });
+
+  test('finishing a job after leaving the sheet preserves the next ticket’s forms', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    let delayed;
+    await page.route('https://api.test/Actions', route => { delayed = route; });
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-cancel-sheet');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#te-note', 'Time draft');
+    await page.fill('#field-note-text', 'Field draft');
+    await delayed.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('#job-banner')).toBeHidden();
+    await expect(page.locator('#te-note')).toHaveValue('Time draft');
+    await expect(page.locator('#field-note-text')).toHaveValue('Field draft');
+  });
+
+  test('a dismissed finish cannot be submitted twice and can be retried after failure', async ({ page }) => {
+    await seedActiveJob(page, 101);
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.click('#btn-cancel-sheet');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.click('#banner-btn');
+    await expect(page.locator('#btn-post-finish')).toBeHidden();
+    await expect(page.locator('.toast-info')).toContainText(/posting.*#101/i);
+    await pending.fulfill({ status: 400, body: 'Rejected' });
+    await expect(page.locator('.toast-error')).toContainText(/failed/i);
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#job-banner')).toBeHidden();
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -187,12 +345,16 @@ test.describe('Job flow', () => {
     await expect(page.locator('#banner-btn')).toContainText(/check out/i);
   });
 
-  test('Check Out transitions to done phase and shows Finish & Log', async ({ page }) => {
+  test('Check Out shows Finish & Log and posting resets the job controls', async ({ page }) => {
     await page.locator('[data-action="startTravel"]').first().click();
     await page.locator('#job-actions-container [data-action="stopTravel"]').click();
     await page.locator('#job-actions-container [data-action="checkIn"]').click();
     await page.locator('#job-actions-container [data-action="checkOut"]').click();
-    await expect(page.locator('#job-actions-container [data-action="finishLog"]')).toBeVisible();
+    await page.locator('#job-actions-container [data-action="finishLog"]').click();
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await expect(page.locator('#job-actions-container [data-action="startTravel"]')).toBeVisible();
+    await expect(page.locator('#detail-activity-log')).toContainText('No activity yet');
   });
 
   test('job events appear in the activity log', async ({ page }) => {
@@ -256,6 +418,74 @@ test.describe('Time entry', () => {
     await expect(page.locator('#te-end')).toHaveValue('');
   });
 
+  test('a delayed post cannot clear the next ticket’s time form', async ({ page }) => {
+    let delayed;
+    await page.route('https://api.test/Actions', route => { delayed = route; });
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.click('#btn-post-time');
+    await expect.poll(() => !!delayed).toBe(true);
+    await page.click('#btn-back');
+    await page.locator('.ticket-card[data-ticket-id="102"]').click();
+    await page.fill('#te-start', '11:00');
+    await page.fill('#te-end', '12:00');
+    await page.fill('#te-note', 'New work');
+    await delayed.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('.toast-success')).toContainText(/posted/i);
+    await expect(page.locator('#te-start')).toHaveValue('11:00');
+    await expect(page.locator('#te-end')).toHaveValue('12:00');
+    await expect(page.locator('#te-note')).toHaveValue('New work');
+  });
+
+  for (const stage of ['denial', 'discovery']) {
+    test(`late ${stage} cannot change another ticket’s action type or tab`, async ({ page }) => {
+      let pending;
+      let discoveries = 0;
+      const denial = { status: 403, body: 'You do not have access' };
+      const permitted = { json: [{ id: 88, name: 'Only for 101' }] };
+      await page.route('https://api.test/Actions', route => {
+        if (stage === 'denial') pending = route;
+        else return route.fulfill(denial);
+      });
+      await page.route('https://api.test/Ticket/101/ActionTypes', route => {
+        discoveries++;
+        if (stage === 'discovery') pending = route;
+        else return route.fulfill(permitted);
+      });
+      await page.fill('#te-start', '09:00');
+      await page.fill('#te-end', '10:00');
+      const originalButton = await page.locator('#btn-post-time').elementHandle();
+      await originalButton.click();
+      await expect.poll(() => !!pending).toBe(true);
+      await page.click('#btn-back');
+      await page.locator('.ticket-card[data-ticket-id="102"]').click();
+      await page.fill('#te-note', 'For 102');
+      await pending.fulfill(stage === 'denial' ? denial : permitted);
+      // Wait for the original handler's finally block, even after the form was replaced.
+      await expect.poll(() => originalButton.evaluate(btn => btn.disabled)).toBe(false);
+      expect(await page.evaluate(() => JSON.parse(localStorage.fo_config).actionTypeId)).toBe(2);
+      expect(discoveries).toBe(stage === 'denial' ? 0 : 1);
+      await page.click('#btn-back');
+      await expect(page.locator('#tab-dashboard')).toBeVisible();
+    });
+  }
+
+  test('an access denial still discovers action types for the current ticket', async ({ page }) => {
+    await page.route('https://api.test/Actions', route =>
+      route.fulfill({ status: 403, body: 'You do not have access' })
+    );
+    await page.route('https://api.test/Ticket/101/ActionTypes', route =>
+      route.fulfill({ json: [{ id: 88, name: 'Only for 101' }] })
+    );
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.click('#btn-post-time');
+    await expect(page.locator('.toast-info')).toContainText('selected 88');
+    await page.click('#btn-back');
+    await expect(page.locator('#tab-settings')).toBeVisible();
+    await expect(page.locator('#set-action-type')).toHaveValue('88');
+  });
+
   test('autofill populates times from a completed job', async ({ page }) => {
     await seedActiveJob(page);
     await page.reload();
@@ -268,14 +498,27 @@ test.describe('Time entry', () => {
   });
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Ticket ownership and time posting
-// ─────────────────────────────────────────────────────────────────────────────
-test.describe('Ticket ownership', () => {
+test.describe('Saved work and acknowledgments', () => {
   test.beforeEach(async ({ page }) => {
     await seedAuth(page);
     await mockHaloAPI(page);
   });
+
+  async function openSession(context, identity) {
+    const tab = await context.newPage();
+    await seedAuth(tab, identity);
+    await mockHaloAPI(tab);
+    await tab.goto('/');
+    await expect(tab.locator('.ticket-card').first()).toBeVisible();
+    return tab;
+  }
+
+  async function checkOut(page, id = 101) {
+    await page.click(`.ticket-card[data-ticket-id="${id}"]`);
+    await page.click('#job-actions-container [data-action="checkIn"]');
+    await page.click('#job-actions-container [data-action="checkOut"]');
+    await page.click('#btn-back');
+  }
 
   function capturePosts(page) {
     const posts = [];
@@ -287,114 +530,51 @@ test.describe('Ticket ownership', () => {
     return posts;
   }
 
-  async function fillTime(page, note) {
-    await page.fill('#te-start', '09:00');
-    await page.fill('#te-end', '10:00');
-    await page.fill('#te-note', note);
-  }
-
-  async function finishJob(page) {
-    await page.click('.ticket-card[data-ticket-id="101"]');
-    await page.click('#job-actions-container [data-action="checkIn"]');
-    await page.click('#job-actions-container [data-action="checkOut"]');
-    await page.click('#btn-back');
-  }
-
-  test('a second ticket cannot see or add notes to the active job', async ({ page }) => {
-    const posts = capturePosts(page);
-    await page.goto('/');
-    await finishJob(page);
-    await page.click('.ticket-card[data-ticket-id="101"]');
-    await page.fill('#field-note-text', 'Rack 101');
-    await page.click('#btn-log-note');
-    await page.click('#btn-back');
-    await page.click('.ticket-card[data-ticket-id="102"]');
-    await page.fill('#field-note-text', 'Printer 102');
-    await page.click('#btn-log-note');
-    const activity = await page.locator('#detail-activity-log').innerText();
-    const draft = await page.inputValue('#field-note-text');
-    await page.click('#btn-back');
-    await page.click('#banner-btn');
-    await page.click('#btn-post-finish');
-    await expect(page.locator('#bottom-sheet')).toBeHidden();
-    expect(posts).toEqual([[expect.objectContaining({
-      ticket_id: 101, note: 'Job started for #101\nRack 101', timetaken: 1,
-    })]]);
-    expect(activity).toContain('No activity yet');
-    expect(draft).toBe('Printer 102');
-    expect(await page.evaluate(() => localStorage.getItem('fo_today'))).not.toContain('Printer 102');
-  });
-
-  test('late details cannot bind a previous ticket to the visible form', async ({ page }) => {
-    const posts = capturePosts(page);
-    let firstClient;
-    await page.route('https://api.test/Client/10', route => { firstClient = route; });
-    await page.goto('/');
-    await page.click('.ticket-card[data-ticket-id="101"]');
-    await expect.poll(() => !!firstClient).toBe(true);
-    await page.click('#btn-back');
-    await page.click('.ticket-card[data-ticket-id="102"]');
-    await expect(page.locator('#te-note')).toBeVisible();
-    const finished = page.waitForEvent('requestfinished', r => r.url().endsWith('/Client/10'));
-    await firstClient.fulfill({ json: { name: 'Client 101' } });
-    await finished;
-    await expect(page.locator('#detail-tid')).toHaveText('#102');
-    await fillTime(page, 'Printer 102');
-    await page.click('#btn-post-time');
-    await expect(page.locator('.toast-success')).toContainText(/posted/i);
-    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 102, note: 'Printer 102' })]]);
-    await expect(page.locator('#detail-body')).not.toContainText('Client 101');
-  });
-
-  test('a delayed acknowledgment leaves the next ticket draft intact', async ({ page }) => {
-    const posts = capturePosts(page);
+  async function holdFinish(page) {
     let pending;
     await page.route('https://api.test/Actions', route => { pending = route; });
-    await page.goto('/');
-    await page.click('.ticket-card[data-ticket-id="101"]');
-    await fillTime(page, 'Rack 101');
-    await page.click('#btn-post-time');
-    await expect(page.locator('#btn-post-time')).toBeDisabled();
-    await page.click('#btn-back');
-    await page.click('.ticket-card[data-ticket-id="102"]');
-    await fillTime(page, 'Printer 102');
-    await pending.fulfill({ json: [{ id: 999 }] });
-    await expect(page.locator('.toast-success')).toContainText(/posted/i);
-    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Rack 101' })]]);
-    expect(await page.inputValue('#te-note')).toBe('Printer 102');
-    expect(await page.inputValue('#te-start')).toBe('09:00');
-  });
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect.poll(() => !!pending).toBe(true);
+    return pending;
+  }
 
-  for (const [flow, operation] of [['manual', 'setItem'], ['finish', 'setItem'], ['finish', 'removeItem']]) {
-    test(flow + ' time stays posted when localStorage.' + operation + ' fails', async ({ page }) => {
+  for (const [flow, failures] of [
+    ['manual', ['setItem']], ['finish', ['setItem']], ['finish', ['removeItem']],
+    ['finish', ['removeItem', 'setItem']],
+  ]) {
+    test(`${flow} stays posted despite storage failure in ${failures.join(' and ')}`, async ({ page }) => {
       const posts = capturePosts(page);
       await page.goto('/');
       const manual = flow === 'manual';
       if (manual) {
         await page.click('.ticket-card[data-ticket-id="101"]');
-        await fillTime(page, 'Rack 101');
+        await page.fill('#te-start', '09:00');
+        await page.fill('#te-end', '10:00');
+        await page.fill('#te-note', 'Rack 101');
       } else {
-        await finishJob(page);
+        await checkOut(page);
         await page.click('#banner-btn');
         await page.fill('#finish-note', 'Rack 101');
       }
-      await page.evaluate(operation => {
-        const original = Storage.prototype[operation];
-        Storage.prototype[operation] = function (...args) {
-          if (this === localStorage) throw new DOMException('Unavailable', 'SecurityError');
-          return original.apply(this, args);
-        };
-      }, operation);
+      await page.evaluate(operations => {
+        for (const operation of operations) {
+          const original = Storage.prototype[operation];
+          Storage.prototype[operation] = function (...args) {
+            if (this === localStorage) throw new DOMException('Unavailable', 'SecurityError');
+            return original.apply(this, args);
+          };
+        }
+      }, failures);
       const submit = page.locator(manual ? '#btn-post-time' : '#btn-post-finish');
       await submit.click();
       await expect(page.locator('.toast').last()).toContainText(/posted|failed/i);
       if (await submit.isVisible() && await submit.isEnabled()) {
-        // Repeat immediately, even if the notification covers the button.
         await submit.evaluate(button => button.click());
         await expect(page.locator('.toast')).toHaveCount(2);
       }
       expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Rack 101' })]]);
-      await expect(page.locator('.toast-warning').first()).toContainText(/posted.*local/i);
+      await expect(page.locator('.toast-warning').first()).toContainText(/posted.*#101.*local/i);
       await expect(page.locator('.toast-error')).toHaveCount(0);
       if (manual) {
         await expect(page.locator('#te-start')).toHaveValue('');
@@ -409,70 +589,153 @@ test.describe('Ticket ownership', () => {
     });
   }
 
+  test('a manual acknowledgment leaves edits made after submission intact', async ({ page }) => {
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; });
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.fill('#te-note', 'Submitted');
+    await page.click('#btn-post-time');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.fill('#te-note', 'Next draft');
+    await pending.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('.toast-success')).toContainText('#101');
+    await expect(page.locator('#te-note')).toHaveValue('Next draft');
+  });
+
   for (const [name, identity] of [
-    ['a different agent', { agentId: 99 }],
+    ['another agent', { agentId: 99 }],
     ['an unresolved agent', { agentId: null }],
-    ['a different tenant', { tenant: 'other' }],
+    ['another tenant', { tenant: 'other' }],
   ]) {
-    test('a saved job cannot be posted by ' + name, async ({ page, context }) => {
+    test(`${name} cannot restore saved work`, async ({ page, context }) => {
       await page.goto('/');
-      await finishJob(page);
-      const other = await context.newPage();
-      await seedAuth(other, identity);
-      await mockHaloAPI(other);
-      const posts = capturePosts(other);
-      await other.goto('/');
-      await expect(other.locator('.ticket-card').first()).toBeVisible();
-      if (await other.locator('#job-banner').isVisible()) {
-        await other.click('#banner-btn');
-        await other.click('#btn-post-finish');
-        await expect(other.locator('.toast').last()).toBeVisible();
-      }
-      expect(posts).toEqual([]);
+      await checkOut(page);
+      const other = await openSession(context, identity);
       await expect(other.locator('#job-banner')).toBeHidden();
+      await other.click('.nav-btn[data-tab="activity"]');
+      await expect(other.locator('#today-log')).not.toContainText('#101');
       await page.reload();
       await expect(page.locator('#banner-id')).toHaveText('#101');
       await expect(page.locator('#banner-btn')).toHaveText('Finish & Log');
     });
   }
 
-  test('a tab-only job cannot follow a changed tenant', async ({ context }) => {
-    const other = await context.newPage();
-    await seedAuth(other, { agentId: null });
-    await mockHaloAPI(other);
-    await other.goto('/');
-    await finishJob(other);
-    await other.click('.nav-btn[data-tab="settings"]');
-    await other.fill('#set-tenant', 'other');
-    await other.click('#btn-save-settings');
-    await expect(other.locator('.toast-warning').last()).toContainText('Finish the job');
-    expect(await other.evaluate(() => JSON.parse(localStorage.getItem('fo_config')).tenant)).toBe('testco');
-  });
-
-  test('an ownerless legacy job is preserved without offering to post it', async ({ page }) => {
+  test('legacy work stays intact and unclaimed', async ({ page }) => {
     await seedActiveJob(page, 101, true);
     await page.goto('/');
     await expect(page.locator('.ticket-card').first()).toBeVisible();
-    expect(await page.locator('#job-banner').isVisible()).toBe(false);
-    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('fo_job')).ticketId)).toBe(101);
+    await expect(page.locator('#job-banner')).toBeHidden();
+    await checkOut(page, 102);
+    expect(await page.evaluate(() => JSON.parse(localStorage.fo_job).ticketId)).toBe(101);
   });
 
-  test('a rejected finish keeps the job and permits one intentional retry', async ({ page }) => {
-    const posts = capturePosts(page);
-    await page.route('https://api.test/Actions', route =>
-      route.fulfill({ status: 400, body: 'Invalid action' }), { times: 1 });
+  test('unresolved agents keep their work in the current tab only', async ({ context }) => {
+    const tab = await openSession(context, { agentId: null });
+    await checkOut(tab);
+    await expect(tab.locator('#job-banner')).toBeVisible();
+    await tab.click('.nav-btn[data-tab="settings"]');
+    await tab.fill('#set-tenant', 'other');
+    await tab.press('#btn-save-settings', 'Enter');
+    await expect(tab.locator('.toast-warning').last()).toContainText('Finish the job');
+    const other = await openSession(context, { agentId: null });
+    await expect(other.locator('#job-banner')).toBeHidden();
+  });
+
+  test('a delayed finish cannot switch owners or remove another tenant’s job', async ({ page, context }) => {
+    const other = await openSession(context, { tenant: 'other' });
+    await checkOut(other, 102);
     await page.goto('/');
-    await finishJob(page);
+    await checkOut(page);
+    await page.click('.nav-btn[data-tab="settings"]');
+    await page.fill('#set-tenant', 'other');
+    const posts = capturePosts(page);
+    const pending = await holdFinish(page);
+    // A keyboard user can still reach Settings behind the dismissible sheet.
+    await page.press('#btn-save-settings', 'Enter');
+    await expect(page.locator('#badge-label')).toHaveText('testco');
+    await pending.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101 })]]);
+    await page.reload();
+    await expect(page.locator('.ticket-card').first()).toBeVisible();
+    await expect(page.locator('#job-banner')).toBeHidden();
+    await other.reload();
+    await expect(other.locator('#job-banner')).toBeVisible();
+    await expect(other.locator('#banner-id')).toHaveText('#102');
+  });
+
+  test('tenant changes isolate tickets, drafts, history and cached details', async ({ page }) => {
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#field-note-text', 'Rack work');
+    await page.click('#btn-log-note');
+    await page.fill('#field-note-text', 'Rack draft');
+    await page.click('#btn-back');
+    let pending;
+    await page.route('https://api.test/Tickets?*', route => { pending = route; }, { times: 1 });
+    await page.evaluate(() => { window.previousList = window.loadTickets(); });
+    await expect.poll(() => !!pending).toBe(true);
+    await page.click('.nav-btn[data-tab="settings"]');
+    await page.fill('#set-tenant', 'other');
+    await page.press('#btn-save-settings', 'Enter');
+    await pending.fulfill({ json: MOCK_TICKETS });
+    await page.evaluate(() => window.previousList);
+    await page.click('.nav-btn[data-tab="activity"]');
+    await expect(page.locator('#today-log')).not.toContainText('Rack work');
+    await page.click('.nav-btn[data-tab="dashboard"]');
+    await expect(page.locator('.ticket-card')).toHaveCount(0);
+    await mockHaloAPI(page, { tickets: [{ ...MOCK_TICKETS[0], summary: 'Other printer' }] });
+    await page.route('https://api.test/Client/10', route => route.fulfill({ json: { name: 'Other client' } }));
+    await page.click('#btn-refresh');
+    await page.locator('.ticket-card', { hasText: 'Other printer' }).click();
+    await expect(page.locator('#detail-body')).toContainText('Other client');
+    await expect(page.locator('#field-note-text')).toHaveValue('');
+    await page.click('#btn-back');
+    await page.click('.nav-btn[data-tab="settings"]');
+    await page.fill('#set-tenant', 'testco');
+    await page.press('#btn-save-settings', 'Enter');
+    await page.click('.nav-btn[data-tab="activity"]');
+    await expect(page.locator('#today-log')).toContainText('Rack work');
+    await expect(page.locator('#banner-id')).toHaveText('#101');
+  });
+
+  test('a stale finish cannot post again or clear a newer job', async ({ page, context }) => {
+    await page.goto('/');
+    await checkOut(page);
+    const stale = await openSession(context);
+    const posts = capturePosts(stale);
+    await stale.click('#banner-btn');
     await page.click('#banner-btn');
-    await page.fill('#finish-note', 'Rack 101');
-    await page.click('#btn-post-finish');
-    await expect(page.locator('.toast-error')).toContainText(/failed to post/i);
-    await expect(page.locator('#finish-note')).toHaveValue('Rack 101');
-    expect(posts).toHaveLength(1);
     await page.click('#btn-post-finish');
     await expect(page.locator('#bottom-sheet')).toBeHidden();
-    expect(posts).toEqual([posts[0], posts[0]]);
-    expect(posts[0]).toMatchObject([{ ticket_id: 101, note: 'Rack 101' }]);
+    await checkOut(page, 102);
+    await stale.click('#btn-post-finish');
+    await expect(stale.locator('.toast-warning')).toContainText(/reload/i);
+    expect(posts).toEqual([]);
+    await page.reload();
+    await expect(page.locator('#banner-id')).toHaveText('#102');
+  });
+
+  test('an acknowledgment preserves newer work saved in another tab', async ({ page, context }) => {
+    await page.goto('/');
+    await checkOut(page);
+    const pending = await holdFinish(page);
+    const other = await openSession(context);
+    await other.click('.ticket-card[data-ticket-id="101"]');
+    await other.fill('#field-note-text', 'New work');
+    await other.click('#btn-log-note');
+    await expect(other.locator('#detail-activity-log')).toContainText('New work');
+    await pending.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.reload();
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await expect(page.locator('#detail-activity-log')).toContainText('New work');
+    await page.click('#btn-back');
+    await page.click('.nav-btn[data-tab="activity"]');
+    await expect(page.locator('#today-log')).toContainText('New work');
   });
 });
 

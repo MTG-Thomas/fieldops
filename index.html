@@ -1278,16 +1278,19 @@ const S = {
   config:       null,   // { tenant, authServer, resourceServer, clientId, redirectUri, ticketFilter, actionTypeId }
   auth:         null,   // { access_token, refresh_token, expires_at, agent_id, agent_name }
   tickets:      [],
+  ticketRevision: 0,
+  owner:        null,
+  draftsByOwner: new Map(),
   clientCache:  {},
   siteCache:    {},
   activeJob:    null,   // { ticketId, ticketSummary, travelStart, travelEnd, onsiteStart, onsiteEnd, log[] }
-  jobKey:       null,
-  finishing:    false,
+  finishingJob: null,   // A pending submission outlives its dismissible sheet
   todayLog:     [],
   photos:       [],     // [{ dataUrl, name, ts }]  — in-memory only
   currentTab:   'dashboard',
   currentTicket: null,
-  detailVersion: 0,
+  detailRevision: 0,
+  fieldNoteDrafts: new Map(), // In memory only, keyed by ticket while switching jobs
   gpsPos:       null,
   gpsWatch:     null,
   timerHandle:  null,
@@ -1321,52 +1324,81 @@ function clearAuth() {
   sessionStorage.removeItem(SK.PKCE_V);
 }
 
-// The legacy fo_job has no owner. Leave it intact and never claim it on sign-in.
-function activeJobKey() {
-  // The configured ticket filter is not proof of the signed-in agent's identity.
+// Only a resolved sign-in can own persisted work. Never claim unscoped legacy data.
+function workOwner(cfg = S.config) {
   const agent = S.auth?.agent_id;
-  if (!agent) return null;
-  return SK.ACTIVE_JOB + ':' + JSON.stringify([S.config.tenant, S.config.resourceServer, String(agent)]);
+  return agent ? JSON.stringify([cfg.tenant, cfg.resourceServer, String(agent)]) : null;
 }
 
-function restoreActiveJob() {
-  stopTimer();
-  S.jobKey = activeJobKey();
-  try { S.activeJob = S.jobKey && JSON.parse(localStorage.getItem(S.jobKey)); }
-  catch { S.activeJob = null; }
-  updateActiveJobBanner();
+function workKey(base) {
+  return S.owner && base + ':' + S.owner;
+}
+
+function loadActiveJob(key) {
+  if (!key) return null;
+  const job = JSON.parse(localStorage.getItem(key));
+  if (job?.revision && sessionStorage.getItem(key) === job.revision) return null;
+  return job;
+}
+
+function matchesSavedJob(key, expected) {
+  if (!key) return true; // Tab-only work.
+  const saved = loadActiveJob(key);
+  if (!saved || !expected) return saved === expected;
+  return saved.revision && saved.revision === expected.revision && saved.ticketId === expected.ticketId;
+}
+
+function jobIsCurrent() {
+  try {
+    if (S.owner === workOwner() && matchesSavedJob(workKey(SK.ACTIVE_JOB), S.activeJob)) return true;
+  } catch { /* Cannot confirm which job is saved. */ }
+  showToast('Saved job changed or unavailable. Reload before continuing.', 'warning');
+  return false;
 }
 
 function saveActiveJob() {
-  if (!S.jobKey) return;
-  if (S.activeJob) localStorage.setItem(S.jobKey, JSON.stringify(S.activeJob));
-  else {
-    try { localStorage.removeItem(S.jobKey); }
-    catch (err) {
-      // If removal alone failed, keep the acknowledged job from returning on reload.
-      localStorage.setItem(S.jobKey, 'null');
-      throw err;
-    }
+  if (!S.owner) return;
+  S.activeJob.revision = crypto.randomUUID();
+  localStorage.setItem(workKey(SK.ACTIVE_JOB), JSON.stringify(S.activeJob));
+}
+
+// Never remove newer work saved by another tab while this request was pending.
+function clearPostedJob(submitted) {
+  const { key, revision } = submitted;
+  if (!key) return true;
+  try {
+    if (!matchesSavedJob(key, submitted)) return false;
+    try { localStorage.removeItem(key); return true; }
+    catch { localStorage.setItem(key, 'null'); }
+  } catch {
+    // When all local writes fail, remember just the accepted revision in this tab.
+    try { sessionStorage.setItem(key, revision); } catch { /* Warn below. */ }
   }
+  return false;
 }
 
 function loadTodayLog() {
-  try {
-    const storedDate = localStorage.getItem(SK.TODAY_DATE);
-    const today = new Date().toDateString();
-    if (storedDate !== today) {
-      localStorage.setItem(SK.TODAY_DATE, today);
-      localStorage.removeItem(SK.TODAY_LOG);
-      return [];
-    }
-    const r = localStorage.getItem(SK.TODAY_LOG);
-    return r ? JSON.parse(r) : [];
-  } catch { return []; }
+  if (!S.owner || localStorage.getItem(workKey(SK.TODAY_DATE)) !== new Date().toDateString()) return [];
+  return JSON.parse(localStorage.getItem(workKey(SK.TODAY_LOG))) || [];
 }
 
 function saveTodayLog() {
-  localStorage.setItem(SK.TODAY_LOG, JSON.stringify(S.todayLog));
-  localStorage.setItem(SK.TODAY_DATE, new Date().toDateString());
+  if (!S.owner) return;
+  localStorage.setItem(workKey(SK.TODAY_LOG), JSON.stringify(S.todayLog));
+  localStorage.setItem(workKey(SK.TODAY_DATE), new Date().toDateString());
+}
+
+function restoreWork() {
+  stopTimer();
+  S.owner = workOwner();
+  const drafts = S.draftsByOwner.get(S.owner);
+  S.fieldNoteDrafts = drafts?.notes || new Map();
+  S.photos = drafts?.photos || [];
+  try { S.activeJob = loadActiveJob(workKey(SK.ACTIVE_JOB)); }
+  catch { S.activeJob = null; }
+  try { S.todayLog = loadTodayLog(); }
+  catch { S.todayLog = []; }
+  updateActiveJobBanner();
 }
 
 // ─────────────────────────────────────────────────────────
@@ -1565,6 +1597,10 @@ function signOut() {
   S.tickets = [];
   S.clientCache = {};
   S.siteCache   = {};
+  S.draftsByOwner.clear();
+  S.owner = null;
+  S.ticketRevision++;
+  S.fieldNoteDrafts.clear();
   S.photos  = [];
   updateConnectionBadge();
   showScreen('auth');
@@ -1615,6 +1651,7 @@ async function apiRequest(path, options = {}) {
 }
 
 async function loadTickets() {
+  const revision = ++S.ticketRevision;
   S.isLoading = true;
   renderTicketList();
 
@@ -1624,6 +1661,7 @@ async function loadTickets() {
     let url = '/Tickets?open_only=true&count=250';
 
     let tickets = await apiRequest(url);
+    if (revision !== S.ticketRevision) return;
     tickets = Array.isArray(tickets) ? tickets : (tickets?.tickets || []);
 
     if (filter === 'mine' && agentId)  tickets = tickets.filter(t => t.agent_id === agentId);
@@ -1634,6 +1672,7 @@ async function loadTickets() {
     S.tickets = tickets;
     updateConnectionBadge();
   } catch (err) {
+    if (revision !== S.ticketRevision) return;
     console.error('Ticket load error:', err);
     showToast('Failed to load tickets: ' + err.message, 'error');
     updateConnectionBadge(true);
@@ -1646,21 +1685,15 @@ async function loadTickets() {
 async function loadClientDetail(clientId) {
   if (!clientId) return null;
   if (S.clientCache[clientId]) return S.clientCache[clientId];
-  try {
-    const data = await apiRequest(`/Client/${clientId}`);
-    S.clientCache[clientId] = data;
-    return data;
-  } catch { return null; }
+  try { return await apiRequest(`/Client/${clientId}`); }
+  catch { return null; }
 }
 
 async function loadSiteDetail(siteId) {
   if (!siteId) return null;
   if (S.siteCache[siteId]) return S.siteCache[siteId];
-  try {
-    const data = await apiRequest(`/Site/${siteId}`);
-    S.siteCache[siteId] = data;
-    return data;
-  } catch { return null; }
+  try { return await apiRequest(`/Site/${siteId}`); }
+  catch { return null; }
 }
 
 async function postTimeEntry(entry) {
@@ -1694,12 +1727,13 @@ function jobPhase() {
 }
 
 function startJob(ticket) {
+  if (warnIfFinishing() || !jobIsCurrent()) return false;
   if (S.activeJob && S.activeJob.ticketId !== ticket.id) {
-    showToast('Finish the current job before starting a new one.', 'warning');
+    showToast(`Finish job #${S.activeJob.ticketId} before logging work on #${ticket.id}.`, 'warning');
     return false;
   }
   if (!S.activeJob) {
-    if (!S.jobKey) showToast('Agent ID unavailable. This job will only stay in this tab.', 'warning');
+    if (!S.owner) showToast('Agent ID unavailable. This job will only stay in this tab.', 'warning');
     S.activeJob = {
       ticketId:      ticket.id,
       ticketSummary: ticket.summary,
@@ -1775,23 +1809,23 @@ function addJobLog(type, text) {
 }
 
 function addTodayEntry(type, text, ticketId, mins) {
+  if (S.owner) S.todayLog = loadTodayLog();
   S.todayLog.push({ ts: new Date().toISOString(), type, text, ticketId, mins });
   saveTodayLog();
   if (S.currentTab === 'activity') renderTodayActivity();
 }
 
-// A successful POST is final even if either local write fails.
-function recordPostedTime(ticketId, mins, finished = false) {
-  const duration = formatDuration(mins);
+// Once Halo accepts time, a local failure must never invite another POST.
+function recordPostedTime({ owner, ticketId, minutes }, finished = false, saved = true) {
   const label = finished ? 'Job finished & logged' : 'Time entry posted';
-  let saved = true;
-  if (finished) {
-    try { saveActiveJob(); } catch { saved = false; }
-  }
-  try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, mins); }
-  catch { saved = false; }
-  if (saved) showToast(`Time entry posted: ${duration}`, 'success');
-  else showToast('Time posted. Local records may be out of date. Do not repost.', 'warning');
+  const duration = formatDuration(minutes);
+  if (owner === S.owner) {
+    try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes); }
+    catch { saved = false; }
+  } else saved = false;
+  const message = `Time entry posted for #${ticketId}`;
+  if (saved) showToast(finished ? message : `${message}: ${duration}`, 'success');
+  else showToast(message + '. Local records may be out of date. Do not repost.', 'warning');
 }
 
 function minutesBetween(a, b) {
@@ -1879,8 +1913,10 @@ function addPhoto(file) {
     return;
   }
   const reader = new FileReader();
+  const photos = S.photos;
   reader.onload = e => {
-    S.photos.push({ dataUrl: e.target.result, name: file.name, ts: new Date().toISOString() });
+    photos.push({ dataUrl: e.target.result, name: file.name, ts: new Date().toISOString() });
+    if (photos !== S.photos || warnIfFinishing() || !jobIsCurrent()) return;
     addJobLog('photo', `Photo added: ${file.name}`);
     addTodayEntry('photo', `Photo — #${S.activeJob?.ticketId || '?'}`, S.activeJob?.ticketId);
     renderPhotos();
@@ -1927,6 +1963,7 @@ function showTicketDetail(ticket) {
 }
 
 function hideTicketDetail() {
+  S.detailRevision++;
   document.getElementById('ticket-detail').classList.add('hidden');
   document.querySelector('.bottom-nav').classList.remove('hidden');
   stopGPS();
@@ -2038,7 +2075,7 @@ function renderTicketList() {
 // UI — TICKET DETAIL BODY
 // ─────────────────────────────────────────────────────────
 async function renderDetailBody(ticket) {
-  const version = ++S.detailVersion;
+  const revision = ++S.detailRevision;
   const body = document.getElementById('detail-body');
   body.innerHTML = `<p style="color:var(--muted);font-size:13px;padding:8px 0">Loading details…</p>`;
 
@@ -2047,7 +2084,10 @@ async function renderDetailBody(ticket) {
     loadSiteDetail(ticket.site_id),
   ]);
 
-  if (version !== S.detailVersion || S.currentTicket !== ticket) return;
+  // Back or a newer render (even of the same ticket) supersedes this load.
+  if (revision !== S.detailRevision) return;
+  if (client) S.clientCache[ticket.client_id] = client;
+  if (site) S.siteCache[ticket.site_id] = site;
   body.innerHTML = buildDetailHTML(ticket, client, site);
   bindDetailEvents(ticket, client, site);
 }
@@ -2235,13 +2275,19 @@ function bindDetailEvents(ticket, client, site) {
   });
 
   // Log note
+  const fieldNote = document.getElementById('field-note-text');
+  fieldNote.value = S.fieldNoteDrafts.get(ticket.id) || '';
+  fieldNote.addEventListener('input', () => {
+    if (fieldNote.value) S.fieldNoteDrafts.set(ticket.id, fieldNote.value);
+    else S.fieldNoteDrafts.delete(ticket.id);
+  });
   document.getElementById('btn-log-note')?.addEventListener('click', () => {
-    const txt = document.getElementById('field-note-text')?.value?.trim();
-    if (!txt) return;
-    if (!startJob(ticket)) return;
+    const txt = fieldNote.value.trim();
+    if (!txt || !startJob(ticket)) return;
     addJobLog('note', txt);
     addTodayEntry('note', txt, ticket.id);
-    document.getElementById('field-note-text').value = '';
+    fieldNote.value = '';
+    S.fieldNoteDrafts.delete(ticket.id);
     updateActiveJobBanner();
     rerenderDetailActivity();
     showToast('Note logged', 'success');
@@ -2268,10 +2314,11 @@ function bindDetailEvents(ticket, client, site) {
 }
 
 async function postTimeFromForm(ticket) {
-  const start = document.getElementById('te-start');
-  const end   = document.getElementById('te-end');
-  const notes = document.getElementById('te-note');
-  const startVal = start.value, endVal = end.value, note = notes.value;
+  const revision = S.detailRevision;
+  const owner = S.owner;
+  const startVal = document.getElementById('te-start')?.value;
+  const endVal   = document.getElementById('te-end')?.value;
+  const note     = document.getElementById('te-note')?.value || '';
 
   if (!startVal || !endVal) { showToast('Please enter start and end times', 'warning'); return; }
 
@@ -2290,10 +2337,15 @@ async function postTimeFromForm(ticket) {
   try {
     await postTimeEntry({ ticketId: ticket.id, minutes: totalMins, startDatetime: startDt, note });
   } catch (err) {
+    if (revision !== S.detailRevision) {
+      showToast(`Failed to post time for #${ticket.id}: ${err.message}`, 'error');
+      return;
+    }
     if (String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Discovering permitted Action Types for this ticket…', 'error');
       try {
         const permitted = await fetchPermittedActionTypes(ticket.id);
+        if (revision !== S.detailRevision) return;
         if (permitted && permitted.length) {
           populateActionTypeSelect('cfg', permitted);
           populateActionTypeSelect('set', permitted);
@@ -2334,6 +2386,7 @@ async function postTimeFromForm(ticket) {
           openSheet();
         }
       } catch (e) {
+        if (revision !== S.detailRevision) return;
         console.error('Could not load permitted action types:', e);
         showToast('Error discovering permitted Action Types: ' + e.message, 'error');
       }
@@ -2346,11 +2399,14 @@ async function postTimeFromForm(ticket) {
     btn.disabled = false;
     btn.textContent = 'Post to Halo';
   }
-  // Clear only the submitted form. Another ticket may have opened in the meantime.
+  recordPostedTime({ owner, ticketId: ticket.id, minutes: totalMins });
+  if (revision !== S.detailRevision) return;
+  const start = document.getElementById('te-start');
+  const end = document.getElementById('te-end');
+  const notes = document.getElementById('te-note');
   if (start.value === startVal && end.value === endVal && notes.value === note) {
     start.value = end.value = notes.value = '';
   }
-  recordPostedTime(ticket.id, totalMins);
 }
 
 function handleJobAction(action, ticket) {
@@ -2360,6 +2416,7 @@ function handleJobAction(action, ticket) {
       doStartTravel();
       break;
     case 'stopTravel':
+      if (!jobIsCurrent()) return;
       doStopTravel();
       break;
     case 'checkIn':
@@ -2367,15 +2424,20 @@ function handleJobAction(action, ticket) {
       doCheckIn();
       break;
     case 'checkOut':
+      if (!jobIsCurrent()) return;
       doCheckOut();
       break;
     case 'finishLog':
       openFinishSheet();
       return;
   }
-  // Refresh job action buttons in detail
+  refreshDetailJobActions();
+}
+
+function refreshDetailJobActions() {
+  const ticket = S.currentTicket;
   const container = document.getElementById('job-actions-container');
-  if (container) {
+  if (ticket && container) {
     const isActive = S.activeJob?.ticketId === ticket.id;
     const phase    = isActive ? jobPhase() : 'none';
     container.innerHTML = buildJobActionButtons(ticket, phase, isActive);
@@ -2386,10 +2448,12 @@ function handleJobAction(action, ticket) {
 // UI — JOB LOG & PHOTOS (within detail)
 // ─────────────────────────────────────────────────────────
 function renderJobLog() {
-  const log = S.activeJob && S.activeJob.ticketId === S.currentTicket?.id ? S.activeJob.log : [];
-  if (!log.length) return `<p style="color:var(--muted);font-size:13px">No activity yet</p>`;
+  const job = S.activeJob;
+  if (!job?.log?.length || job.ticketId !== S.currentTicket?.id) {
+    return `<p style="color:var(--muted);font-size:13px">No activity yet</p>`;
+  }
 
-  return log.map(e => `
+  return job.log.map(e => `
     <div class="activity-entry">
       <div class="act-dot act-dot-${e.type}"></div>
       <span class="act-time">${fmtTimeShort(e.ts)}</span>
@@ -2499,9 +2563,15 @@ function populateSettingsForm() {
 // ─────────────────────────────────────────────────────────
 // UI — FINISH & LOG BOTTOM SHEET
 // ─────────────────────────────────────────────────────────
+function warnIfFinishing() {
+  if (!S.finishingJob) return false;
+  showToast(`Posting time for #${S.finishingJob.ticketId}. Please wait.`, 'info');
+  return true;
+}
+
 function openFinishSheet() {
   const j     = S.activeJob;
-  if (!j || S.finishing || S.jobKey !== activeJobKey()) return;
+  if (!j || warnIfFinishing() || !jobIsCurrent()) return;
   const onMins  = minutesBetween(j.onsiteStart, j.onsiteEnd || new Date().toISOString());
   const trMins  = minutesBetween(j.travelStart, j.travelEnd || (j.onsiteStart || new Date().toISOString()));
   const photoC  = S.photos.length;
@@ -2552,36 +2622,47 @@ function openFinishSheet() {
 }
 
 async function submitFinishLog(job, onMins) {
-  if (S.finishing || job !== S.activeJob || S.jobKey !== activeJobKey()) return;
+  if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
+  const submitted = {
+    owner: S.owner, key: workKey(SK.ACTIVE_JOB), revision: job.revision,
+    ticketId: job.ticketId, minutes: Math.max(1, onMins),
+  };
   const note   = document.getElementById('finish-note')?.value || '';
   const startDt = job.onsiteStart || job.travelStart || new Date().toISOString();
   const btn    = document.getElementById('btn-post-finish');
-  const cancel = document.getElementById('btn-cancel-sheet');
-  S.finishing = btn.disabled = cancel.disabled = true;
+  S.finishingJob = job;
+  btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
   try {
-    await postTimeEntry({ ticketId: job.ticketId, minutes: Math.max(1, onMins), startDatetime: startDt, note });
+    await postTimeEntry({ ticketId: submitted.ticketId, minutes: submitted.minutes, startDatetime: startDt, note });
   } catch (err) {
-    if (String(err.message).includes('You do not have access')) {
+    if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
       switchTab('settings');
     } else {
-      showToast('Failed to post: ' + err.message, 'error');
+      showToast(`Failed to post time for #${job.ticketId}: ${err.message}`, 'error');
     }
-    cancel.disabled = btn.disabled = false;
+    btn.disabled = false;
     btn.textContent = 'Post Time Entry';
     return;
   } finally {
-    S.finishing = false;
+    S.finishingJob = null;
   }
+  const saved = clearPostedJob(submitted);
+  recordPostedTime(submitted, true, saved);
+  if (submitted.owner !== S.owner || job !== S.activeJob || submitted.revision !== job.revision) return;
   S.activeJob = null;
   S.photos = [];
-  closeSheet();
   updateActiveJobBanner();
   renderTicketList();
-  if (S.currentTicket?.id === job.ticketId) renderDetailBody(S.currentTicket);
-  recordPostedTime(job.ticketId, Math.max(1, onMins), true);
+  // The user may have dismissed the sheet and started a different form.
+  if (S.currentTicket) {
+    refreshDetailJobActions();
+    rerenderDetailActivity();
+    renderPhotos();
+  }
+  if (btn.closest('.bottom-sheet.open')) closeSheet();
 }
 
 function openSheet() {
@@ -2591,7 +2672,6 @@ function openSheet() {
 }
 
 function closeSheet() {
-  if (S.finishing) return;
   const sheet = document.getElementById('bottom-sheet');
   sheet.classList.remove('open');
   setTimeout(() => {
@@ -2693,19 +2773,28 @@ function bindGlobalEvents() {
     // Preserve any existing advanced config (manual mappings, etc.)
     const cfg = Object.assign({}, S.config || {}, formCfg);
     cfg.actionTypeMap = (S.config && S.config.actionTypeMap) ? S.config.actionTypeMap : (cfg.actionTypeMap || {});
-    if (S.activeJob && !S.jobKey && (cfg.tenant !== S.config.tenant ||
-        cfg.resourceServer !== S.config.resourceServer || cfg.agentId !== S.config.agentId)) {
+    const changingOwner = workOwner(cfg) !== S.owner || (!S.owner &&
+      (cfg.tenant !== S.config.tenant || cfg.resourceServer !== S.config.resourceServer || cfg.agentId !== S.config.agentId));
+    if (changingOwner && warnIfFinishing()) return;
+    if (changingOwner && !S.owner && (S.activeJob || S.photos.length || S.fieldNoteDrafts.size)) {
       showToast('Finish the job in this tab before changing tenants or agents.', 'warning');
       return;
     }
     saveConfig(cfg);
     S.config = cfg;
-    if (S.jobKey !== activeJobKey()) {
-      restoreActiveJob();
+    if (changingOwner) {
+      S.draftsByOwner.set(S.owner, { notes: S.fieldNoteDrafts, photos: S.photos });
+      hideTicketDetail();
+      S.ticketRevision++;
+      S.isLoading = false;
+      S.tickets = [];
+      S.clientCache = {};
+      S.siteCache = {};
+      restoreWork();
       renderTicketList();
     }
     try { renderActionTypeMappings(); } catch (e) {}
-    showToast('Settings saved', 'success');
+    showToast(changingOwner ? 'Settings saved. Refresh tickets for this account.' : 'Settings saved', 'success');
     updateConnectionBadge();
   });
 
@@ -2850,7 +2939,6 @@ async function init() {
   // Load persisted state
   S.config    = loadConfig();
   S.auth      = loadAuth();
-  S.todayLog  = loadTodayLog();
 
   // Bind all event handlers
   bindGlobalEvents();
@@ -2911,8 +2999,8 @@ async function initApp() {
   showScreen('app');
   updateConnectionBadge();
 
-  // Resolve the job owner only after sign-in, including the OAuth callback.
-  restoreActiveJob();
+  // Wait for sign-in (including the OAuth callback) before restoring any work.
+  restoreWork();
 
   // Auto-refresh token validity check (clear any existing interval first)
   if (S.tokenCheckIntervalId) clearInterval(S.tokenCheckIntervalId);

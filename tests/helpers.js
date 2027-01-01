@@ -5,7 +5,7 @@
  * never touch the real HaloPSA instance.
  *
  * Storage layout (matches the app):
- *   localStorage  — fo_config, fo_job:<owner>, fo_today, fo_date
+ *   localStorage  — fo_config, fo_job:<owner>, fo_today:<owner>, fo_date:<owner>
  *   sessionStorage — fo_auth, fo_pkce_v
  */
 
@@ -22,6 +22,10 @@ const MOCK_CONFIG = {
   actionOutcomeId: null,
   actionTypeMap: {},
 };
+
+const MOCK_OWNER = JSON.stringify([MOCK_CONFIG.tenant, MOCK_CONFIG.resourceServer, String(MOCK_CONFIG.agentId)]);
+const MOCK_JOB = 'fo_job:' + MOCK_OWNER;
+const MOCK_TODAY = 'fo_today:' + MOCK_OWNER;
 
 const MOCK_TICKETS = [
   {
@@ -103,11 +107,11 @@ async function seedAuth(page, { tenant = MOCK_CONFIG.tenant, agentId = 37 } = {}
  * @param {boolean} legacy Seed old, unowned storage for upgrade tests.
  */
 async function seedActiveJob(page, ticketId = 101, legacy = false) {
-  const { tenant, resourceServer, agentId } = MOCK_CONFIG;
-  const key = legacy ? 'fo_job' : 'fo_job:' + JSON.stringify([tenant, resourceServer, String(agentId)]);
+  const key = legacy ? 'fo_job' : MOCK_JOB;
   await page.addInitScript(({ id, key }) => {
     const now = Date.now();
     const job = {
+      revision: key === 'fo_job' ? undefined : 'fixture-revision',
       ticketId: id,
       ticketSummary: 'Server down at client site',
       travelStart:  new Date(now - 30 * 60_000).toISOString(),
@@ -160,6 +164,8 @@ async function mockHaloAPI(page, { tickets = MOCK_TICKETS } = {}) {
 }
 
 module.exports = {
+  MOCK_JOB,
+  MOCK_TODAY,
   MOCK_CONFIG,
   MOCK_TICKETS,
   MOCK_CLIENT,
