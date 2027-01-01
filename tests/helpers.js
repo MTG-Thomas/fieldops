@@ -5,7 +5,7 @@
  * never touch the real HaloPSA instance.
  *
  * Storage layout (matches the app):
- *   localStorage  — fo_config, fo_job:<owner>, fo_today:<owner>, fo_date:<owner>
+ *   localStorage  — fo_config, fo_job:<owner>, fo_posted_jobs:<owner>, fo_today:<owner>, fo_date:<owner>
  *   sessionStorage — fo_auth, fo_pkce_v
  */
 
@@ -25,6 +25,7 @@ const MOCK_CONFIG = {
 
 const MOCK_OWNER = JSON.stringify([MOCK_CONFIG.tenant, MOCK_CONFIG.resourceServer, String(MOCK_CONFIG.agentId)]);
 const MOCK_JOB = 'fo_job:' + MOCK_OWNER;
+const MOCK_RECEIPTS = 'fo_posted_jobs:' + MOCK_OWNER;
 const MOCK_TODAY = 'fo_today:' + MOCK_OWNER;
 
 const MOCK_TICKETS = [
@@ -155,7 +156,8 @@ async function mockHaloAPI(page, { tickets = MOCK_TICKETS } = {}) {
       return route.fulfill({ json: MOCK_SITE });
     }
     if (path === '/Actions' && route.request().method() === 'POST') {
-      return route.fulfill({ status: 200, json: [{ id: 999, ticket_id: 101 }] });
+      const [action] = route.request().postDataJSON();
+      return route.fulfill({ status: 200, json: [{ id: 999, ticket_id: action.ticket_id }] });
     }
 
     // All other endpoints (discovery probes, /Agent, /Me, etc.) → 404
@@ -165,6 +167,7 @@ async function mockHaloAPI(page, { tickets = MOCK_TICKETS } = {}) {
 
 module.exports = {
   MOCK_JOB,
+  MOCK_RECEIPTS,
   MOCK_TODAY,
   MOCK_CONFIG,
   MOCK_TICKETS,

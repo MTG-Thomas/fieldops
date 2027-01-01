@@ -1,6 +1,7 @@
 const { test, expect } = require('@playwright/test');
 const {
   MOCK_JOB,
+  MOCK_RECEIPTS,
   MOCK_TODAY,
   MOCK_TICKETS,
   seedConfig,
@@ -532,7 +533,7 @@ test.describe('Saved work and acknowledgments', () => {
 
   async function holdFinish(page) {
     let pending;
-    await page.route('https://api.test/Actions', route => { pending = route; });
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
     await page.click('#banner-btn');
     await page.click('#btn-post-finish');
     await expect.poll(() => !!pending).toBe(true);
@@ -719,24 +720,145 @@ test.describe('Saved work and acknowledgments', () => {
     await expect(page.locator('#banner-id')).toHaveText('#102');
   });
 
-  test('an acknowledgment preserves newer work saved in another tab', async ({ page, context }) => {
-    await page.goto('/');
-    await checkOut(page);
-    const pending = await holdFinish(page);
-    const other = await openSession(context);
-    await other.click('.ticket-card[data-ticket-id="101"]');
-    await other.fill('#field-note-text', 'New work');
-    await other.click('#btn-log-note');
-    await expect(other.locator('#detail-activity-log')).toContainText('New work');
-    await pending.fulfill({ json: [{ id: 999 }] });
-    await expect(page.locator('#bottom-sheet')).toBeHidden();
-    await page.reload();
-    await page.click('.ticket-card[data-ticket-id="101"]');
-    await expect(page.locator('#detail-activity-log')).toContainText('New work');
-    await page.click('#btn-back');
-    await page.click('.nav-btn[data-tab="activity"]');
-    await expect(page.locator('#today-log')).toContainText('New work');
-  });
+  for (const edit of ['field note', 'photo']) {
+    test(`a later ${edit} cannot replay accepted time`, async ({ page, context }) => {
+      const posts = capturePosts(context);
+      await page.goto('/');
+      await checkOut(page);
+      const pending = await holdFinish(page);
+      const other = await openSession(context);
+      await other.click('.ticket-card[data-ticket-id="101"]');
+      await expect(other.locator('#btn-log-note')).toBeVisible();
+      if (edit === 'photo') {
+        await other.setInputFiles('#photo-input', {
+          name: 'edit.png', mimeType: 'image/png',
+          buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+        });
+      } else {
+        await other.fill('#field-note-text', 'New work');
+        await other.click('#btn-log-note');
+      }
+      const added = edit === 'photo' ? 'Photo added: edit.png' : 'New work';
+      await expect(other.locator('#detail-activity-log')).toContainText(added);
+      const changed = await other.evaluate(key => localStorage[key], MOCK_JOB);
+      await other.click('#btn-back');
+      await other.click('#banner-btn');
+      await pending.fulfill({ json: [{ id: 999, ticket_id: 101 }] });
+      await expect(page.locator('#bottom-sheet')).toBeHidden();
+      const fresh = await openSession(context);
+      await fresh.click('.ticket-card[data-ticket-id="101"]');
+      await expect(fresh.locator('#detail-activity-log')).toContainText(added);
+      await expect(fresh.locator('[data-action="finishLog"]')).toHaveCount(0);
+      await expect(fresh.locator('#job-banner')).toBeHidden();
+      await fresh.click('#btn-back');
+      await fresh.click('.nav-btn[data-tab="activity"]');
+      await expect(fresh.locator('#today-log')).toContainText(edit === 'photo' ? 'Photo — #101' : added);
+      await expect(fresh.locator('#today-log')).toContainText('Job finished & logged — #101');
+      await other.click('#btn-post-finish');
+      await expect(other.locator('.toast-warning').last()).toContainText(/reload/i);
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 1, note: 'Job started for #101' })]]);
+      expect(await fresh.evaluate(key => localStorage[key], MOCK_JOB)).toBe(changed);
+    });
+  }
+
+  for (const [name, storageKey] of [['job', MOCK_JOB], ['receipt', MOCK_RECEIPTS]]) {
+    test(`accepted time survives one failed ${name} read in stale and fresh tabs`, async ({ page, context }) => {
+      await page.goto('/');
+      await checkOut(page);
+      const stale = await openSession(context);
+      const posts = capturePosts(stale);
+      await stale.click('#banner-btn');
+      const pending = await holdFinish(page);
+      await page.evaluate(key => {
+        const read = Storage.prototype.getItem;
+        Storage.prototype.getItem = function (k) {
+          if (this === localStorage && k === key) {
+            Storage.prototype.getItem = read;
+            window.readFailed = true;
+            throw new DOMException('One read failed', 'SecurityError');
+          }
+          return read.call(this, k);
+        };
+      }, storageKey);
+      await pending.fulfill({ json: [{ id: 999 }] });
+      await expect(page.locator('#bottom-sheet')).toBeHidden();
+      expect(await page.evaluate(() => window.readFailed)).toBe(true);
+      const fresh = await openSession(context);
+      expect(await fresh.evaluate(key => JSON.parse(localStorage[key]), MOCK_RECEIPTS)).toHaveLength(1);
+      await stale.click('#btn-post-finish');
+      await expect(stale.locator('.toast-warning').last()).toContainText(/reload/i);
+      expect(posts).toEqual([]);
+      await expect(fresh.locator('#job-banner')).toBeHidden();
+    });
+  }
+
+  for (const [name, reply] of [
+    ['wrong ticket', { json: [{ id: 999, ticket_id: 102 }] }],
+    ['error object', { json: { error: 'Action rejected' } }],
+    ['validation errors', { json: { errors: { note: ['Invalid note'] } } }],
+    ['failed result', { json: [{ success: false }] }],
+    ['HTML page', { contentType: 'text/html', body: '<html>Sign in</html>' }],
+    ['invalid JSON', { contentType: 'application/json', body: '[{' }],
+    ['server failure', { status: 500, body: 'Rejected' }],
+  ]) {
+    test(name + ' keeps the job and final note available for retry', async ({ page }) => {
+      await page.goto('/');
+      await checkOut(page);
+      const before = await page.evaluate(key => localStorage[key], MOCK_JOB);
+      await page.route('https://api.test/Actions', route => route.fulfill(reply), { times: 1 });
+      const posts = capturePosts(page);
+      await page.click('#banner-btn');
+      await page.fill('#finish-note', 'Keep until accepted');
+      await page.click('#btn-post-finish');
+      await expect(page.locator('.toast-error').last()).toContainText('Failed to post time for #101');
+      expect(await page.evaluate(key => localStorage[key], MOCK_JOB)).toBe(before);
+      expect(await page.evaluate(key => localStorage.getItem(key), MOCK_RECEIPTS)).toBeNull();
+      await expect(page.locator('#finish-note')).toHaveValue('Keep until accepted');
+      await expect(page.locator('#btn-post-finish')).toBeEnabled();
+      await page.locator('#btn-post-finish').press('Enter');
+      await expect(page.locator('#bottom-sheet')).toBeHidden();
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Keep until accepted' })], posts[0]]);
+    });
+  }
+
+  for (const status of [200, 400]) {
+    test(`a late HTTP ${status} cannot reopen a later visit to the same ticket`, async ({ page, context }) => {
+      const posts = capturePosts(context);
+      await page.goto('/');
+      await checkOut(page);
+      const first = await holdFinish(page);
+      const other = await openSession(context);
+      // Both requests began before either tab received an acknowledgment.
+      const late = await holdFinish(other);
+      await first.fulfill({ status: 204 });
+      await expect(page.locator('#bottom-sheet')).toBeHidden();
+      await checkOut(page);
+      const next = await holdFinish(page);
+      const editor = await openSession(context);
+      await editor.click('.ticket-card[data-ticket-id="101"]');
+      await editor.fill('#field-note-text', 'Newer visit');
+      await editor.click('#btn-log-note');
+      await expect(editor.locator('#detail-activity-log')).toContainText('Newer visit');
+      await next.fulfill({ json: { id: 1000, ticket_id: '101', errors: [] } });
+      await expect(page.locator('#bottom-sheet')).toBeHidden();
+      await late.fulfill({ status, json: [{ id: 999 }] });
+      if (status === 400) {
+        await expect(other.locator('.toast-error')).toContainText('400');
+        await other.click('#btn-post-finish');
+        await expect(other.locator('.toast-warning')).toContainText(/reload/i);
+      } else {
+        await expect(other.locator('#bottom-sheet')).toBeHidden();
+      }
+      const fresh = await openSession(context);
+      await expect(fresh.locator('#job-banner')).toBeHidden();
+      await fresh.click('.ticket-card[data-ticket-id="101"]');
+      await expect(fresh.locator('#detail-activity-log')).toContainText('Newer visit');
+      expect(posts).toHaveLength(3);
+      expect(posts[1]).toEqual(posts[0]);
+      expect(posts[2][0]).toMatchObject({ ticket_id: 101, timetaken: 1 });
+      expect(posts[2][0].startdatetime).not.toBe(posts[0][0].startdatetime);
+    });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
