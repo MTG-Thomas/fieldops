@@ -1294,6 +1294,7 @@ const S = {
   currentTab:   'dashboard',
   currentTicket: null,
   detailRevision: 0,
+  sheetRevision: 0,
   fieldNoteDrafts: new Map(), // In memory only, keyed by ticket while switching jobs
   gpsPos:       null,
   gpsWatch:     null,
@@ -1494,6 +1495,7 @@ function saveTodayLog() {
 }
 
 function restoreWork() {
+  resetAccountSheet();
   stopTimer();
   S.owner = workOwner();
   const drafts = S.draftsByOwner.get(S.owner);
@@ -1935,6 +1937,10 @@ function addTodayEntry(type, text, ticketId, mins) {
   if (S.currentTab === 'activity') renderTodayActivity();
 }
 
+function canShowPostResult(owner) {
+  return owner === S.owner && !document.getElementById('screen-app').classList.contains('hidden');
+}
+
 // Once Halo accepts time, a local failure must never invite another POST.
 function recordPostedTime({ owner, ticketId, minutes }, finished = false, saved = true) {
   const label = finished ? 'Job finished & logged' : 'Time entry posted';
@@ -1942,7 +1948,8 @@ function recordPostedTime({ owner, ticketId, minutes }, finished = false, saved 
   if (owner === S.owner) {
     try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes); }
     catch { saved = false; }
-  } else saved = false;
+  }
+  if (!canShowPostResult(owner)) return;
   const message = `Time entry posted for #${ticketId}`;
   if (saved) showToast(finished ? message : `${message}: ${duration}`, 'success');
   else showToast(message + '. Local records may be out of date. Do not repost.', 'warning');
@@ -2060,6 +2067,7 @@ function removePhoto(idx) {
 // UI — SCREENS & TABS
 // ─────────────────────────────────────────────────────────
 function showScreen(name) {
+  if (name !== 'app') resetAccountSheet();
   ['config', 'auth', 'app'].forEach(n => {
     const el = document.getElementById(`screen-${n}`);
     if (el) el.classList.toggle('hidden', n !== name);
@@ -2464,6 +2472,8 @@ function readTimeForm(autofill) {
 
 async function postTimeFromForm(ticket, autofill) {
   const revision = S.detailRevision;
+  const sheetRevision = S.sheetRevision;
+  const canShowDiagnostics = () => revision === S.detailRevision && sheetRevision === S.sheetRevision;
   const owner = S.owner;
   const form = readTimeForm(autofill);
   if (!form) return;
@@ -2477,12 +2487,13 @@ async function postTimeFromForm(ticket, autofill) {
   try {
     await postTimeEntry({ ticketId: ticket.id, minutes, startDatetime, note });
   } catch (err) {
-    if (revision !== S.detailRevision) {
+    if (!canShowPostResult(owner)) return;
+    if (!canShowDiagnostics()) {
       showToast(`Failed to post time for #${ticket.id}: ${err.message}`, 'error');
       return;
     }
     if (String(err.message).includes('You do not have access')) {
-      await discoverTimeActionTypes(ticket.id, revision);
+      await discoverTimeActionTypes(ticket.id, canShowDiagnostics);
     } else {
       showToast('Failed to post: ' + err.message, 'error');
     }
@@ -2510,15 +2521,15 @@ function clearPostedTimeFields(form) {
   }
 }
 
-async function discoverTimeActionTypes(ticketId, revision) {
+async function discoverTimeActionTypes(ticketId, canShowDiagnostics) {
   showToast('Posting failed: you do not have access to this Action. Discovering permitted Action Types for this ticket…', 'error');
   try {
     const permitted = await fetchPermittedActionTypes(ticketId);
-    if (revision !== S.detailRevision) return;
+    if (!canShowDiagnostics()) return;
     if (permitted?.length) selectPermittedActionType(permitted);
     else showActionTypeDiagnostics();
   } catch (e) {
-    if (revision !== S.detailRevision) return;
+    if (!canShowDiagnostics()) return;
     console.error('Could not load permitted action types:', e);
     showToast('Error discovering permitted Action Types: ' + e.message, 'error');
   }
@@ -2800,6 +2811,7 @@ function openFinishSheet() {
 
 async function submitFinishLog(job, onMins, sentNotes, custom) {
   if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
+  const { sheetRevision, rejectedFinishNotes } = S;
   const photosAtSubmit = new WeakSet(S.photos.get(job.ticketId));
   const submitted = {
     owner: S.owner, key: workKey(SK.ACTIVE_JOB), revision: job.revision,
@@ -2816,9 +2828,11 @@ async function submitFinishLog(job, onMins, sentNotes, custom) {
     const { ticketId, minutes, startDatetime } = submitted;
     await postTimeEntry({ ticketId, minutes, startDatetime, note: note.value });
   } catch (err) {
-    S.rejectedFinishNotes.set(job, custom);
+    // Dismissal keeps retries available, but an account change discards them.
+    if (rejectedFinishNotes !== S.rejectedFinishNotes) return;
+    rejectedFinishNotes.set(job, custom);
     note.readOnly = false;
-    if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
+    if (sheetRevision === S.sheetRevision && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
       switchTab('settings');
     } else {
@@ -2840,7 +2854,7 @@ async function submitFinishLog(job, onMins, sentNotes, custom) {
   if (remaining.length) S.photos.set(job.ticketId, remaining);
   else S.photos.delete(job.ticketId);
   retireActiveJob();
-  if (btn.closest('.bottom-sheet.open')) closeSheet();
+  if (sheetRevision === S.sheetRevision) closeSheet();
 }
 
 function retireActiveJob() {
@@ -2857,18 +2871,36 @@ function retireActiveJob() {
 }
 
 function openSheet() {
+  const revision = ++S.sheetRevision;
+  const sheet = document.getElementById('bottom-sheet');
   document.getElementById('sheet-backdrop').classList.remove('hidden');
-  document.getElementById('bottom-sheet').classList.remove('hidden');
-  requestAnimationFrame(() => document.getElementById('bottom-sheet').classList.add('open'));
+  sheet.classList.remove('hidden');
+  requestAnimationFrame(() => {
+    if (revision === S.sheetRevision) sheet.classList.add('open');
+  });
 }
 
 function closeSheet() {
+  const revision = ++S.sheetRevision;
+  document.getElementById('bottom-sheet').classList.remove('open');
+  setTimeout(() => {
+    if (revision === S.sheetRevision) hideSheet();
+  }, 300);
+}
+
+function hideSheet() {
   const sheet = document.getElementById('bottom-sheet');
   sheet.classList.remove('open');
-  setTimeout(() => {
-    sheet.classList.add('hidden');
-    document.getElementById('sheet-backdrop').classList.add('hidden');
-  }, 300);
+  sheet.classList.add('hidden');
+  document.getElementById('sheet-backdrop').classList.add('hidden');
+  document.getElementById('sheet-body').replaceChildren();
+}
+
+// The sheet and backdrop live outside the app screen.
+function resetAccountSheet() {
+  S.sheetRevision++;
+  S.rejectedFinishNotes = new WeakMap();
+  hideSheet();
 }
 
 // ─────────────────────────────────────────────────────────

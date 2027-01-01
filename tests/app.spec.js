@@ -956,6 +956,83 @@ test.describe('Saved work and acknowledgments', () => {
     await expect(other.locator('#job-banner')).toBeHidden();
   });
 
+  for (const change of ['HTTP 401', 'sign out', 'tenant change']) {
+    test(`Finish clears the previous visit immediately on ${change}`, async ({ page }) => {
+      const posts = capturePosts(page);
+      await seedActiveJob(page);
+      await page.goto('/');
+      await page.click('.nav-btn[data-tab="settings"]');
+      if (change === 'tenant change') await page.fill('#set-tenant', 'other');
+      await page.click('#banner-btn');
+      await page.fill('#finish-note', 'Draft for the original visit');
+
+      if (change === 'HTTP 401') {
+        await page.route('https://api.test/Actions', route => route.fulfill({ status: 401 }));
+        await page.click('#btn-post-finish');
+      } else if (change === 'sign out') {
+        page.once('dialog', dialog => dialog.accept());
+        await page.press('#btn-sign-out', 'Enter');
+      } else {
+        await page.press('#btn-save-settings', 'Enter');
+      }
+      if (change === 'tenant change') await expect(page.locator('#badge-label')).toHaveText('other');
+      else await expect(page.locator('#screen-auth')).toBeVisible();
+
+      expect(await page.locator('#bottom-sheet:visible, #sheet-backdrop:visible').count()).toBe(0);
+      await expect(page.locator('#sheet-body')).toBeEmpty();
+      expect(posts).toHaveLength(change === 'HTTP 401' ? 1 : 0);
+    });
+  }
+
+  test('a late Finish success records the receipt without showing the ticket after sign-out', async ({ page }) => {
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('.nav-btn[data-tab="settings"]');
+    const pending = await holdFinish(page);
+    page.once('dialog', dialog => dialog.accept());
+    await page.press('#btn-sign-out', 'Enter');
+    await expect(page.locator('#screen-auth')).toBeVisible();
+    await pending.fulfill({ json: [{ ticket_id: 101 }] });
+    await expect.poll(() => page.evaluate(key => JSON.parse(localStorage.getItem(key)), MOCK_RECEIPTS)).toHaveLength(1);
+    expect(await page.locator('#toast-zone').innerText()).not.toContain('#101');
+    await expect(page.locator('#sheet-body')).toBeEmpty();
+  });
+
+  test('a previous close timer cannot hide a reopened Finish sheet', async ({ page }) => {
+    await page.clock.install();
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('#banner-btn');
+    await page.evaluate(() => {
+      document.getElementById('btn-cancel-sheet').click();
+      document.getElementById('banner-btn').click();
+    });
+    await page.clock.runFor(350);
+    await expect(page.locator('#finish-note')).toBeVisible();
+    await expect(page.locator('#sheet-backdrop')).toBeVisible();
+  });
+
+  test('late diagnostics cannot replace a newer Finish sheet', async ({ page }) => {
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '09:30');
+    let pending;
+    await page.route('https://api.test/**', route => {
+      if (route.request().method() === 'POST') return route.fulfill({ status: 403, body: 'You do not have access' });
+      if (route.request().url() === 'https://api.test/Ticket/101/ActionTypes') pending = route;
+      else return route.fulfill({ status: 404 });
+    });
+    await page.click('#btn-post-time');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.click('#job-actions-container [data-action="finishLog"]');
+    await page.fill('#finish-note', 'New draft');
+    await pending.fulfill({ status: 404 });
+    await expect(page.locator('#btn-post-time')).toBeEnabled();
+    await expect(page.locator('#finish-note')).toHaveValue('New draft');
+  });
+
   test('a delayed finish cannot switch owners or remove another tenant’s job', async ({ page, context }) => {
     const other = await openSession(context, { tenant: 'other' });
     await checkOut(other, 102);
