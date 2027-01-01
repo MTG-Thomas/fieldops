@@ -1287,6 +1287,7 @@ const S = {
   siteCache:    {},
   activeJob:    null,   // { ticketId, ticketSummary, travelStart, travelEnd, onsiteStart, onsiteEnd, log[] }
   finishingJob: null,   // A pending submission outlives its dismissible sheet
+  rejectedFinishNotes: new WeakMap(), // In memory only, keyed by the active visit
   todayLog:     [],
   photos:       new Map(), // In-memory photo drafts by ticket
   tabNotes:     new Map(), // Logged notes for a tab without a resolved owner
@@ -2779,18 +2780,25 @@ function openFinishSheet() {
     <button id="btn-cancel-sheet" class="btn btn-ghost btn-full mt-8">Cancel</button>
   `;
 
-  // Pre-populate from existing notes
-  const original = notes.map(e => e.text).join('\n');
+  // A rejected summary replaces only the notes that existed when it was written.
+  const retry = S.rejectedFinishNotes.get(j);
+  const texts = notes.map(e => e.text);
+  const original = texts.join('\n');
+  const suggested = retry ? [retry.text, ...texts.slice(retry.replaced)].filter(Boolean).join('\n') : original;
   const field = document.getElementById('finish-note');
-  field.value = original;
-  document.getElementById('btn-post-finish').addEventListener('click', () =>
-    submitFinishLog(j, onMins, field.value === original ? notes : []));
+  field.value = suggested;
+  document.getElementById('btn-post-finish').addEventListener('click', () => {
+    let custom = retry;
+    if (field.value === original) custom = null;
+    else if (field.value !== suggested) custom = { text: field.value, replaced: notes.length };
+    submitFinishLog(j, onMins, notes.slice(custom?.replaced ?? 0), custom);
+  });
   document.getElementById('btn-cancel-sheet').addEventListener('click', closeSheet);
 
   openSheet();
 }
 
-async function submitFinishLog(job, onMins, sentNotes) {
+async function submitFinishLog(job, onMins, sentNotes, custom) {
   if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
   const photosAtSubmit = new WeakSet(S.photos.get(job.ticketId));
   const submitted = {
@@ -2808,6 +2816,7 @@ async function submitFinishLog(job, onMins, sentNotes) {
     const { ticketId, minutes, startDatetime } = submitted;
     await postTimeEntry({ ticketId, minutes, startDatetime, note: note.value });
   } catch (err) {
+    S.rejectedFinishNotes.set(job, custom);
     note.readOnly = false;
     if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
@@ -2835,6 +2844,7 @@ async function submitFinishLog(job, onMins, sentNotes) {
 }
 
 function retireActiveJob() {
+  S.rejectedFinishNotes.delete(S.activeJob);
   S.activeJob = null;
   updateActiveJobBanner();
   renderTicketList();

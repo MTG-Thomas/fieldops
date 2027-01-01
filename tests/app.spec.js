@@ -10,6 +10,16 @@ const {
   mockHaloAPI,
 } = require('./helpers');
 
+function capturePosts(page) {
+  const posts = [];
+  page.on('request', request => {
+    if (request.url() === 'https://api.test/Actions' && request.method() === 'POST') {
+      posts.push(request.postDataJSON());
+    }
+  });
+  return posts;
+}
+
 // The page mocks below handle Halo and OAuth. Keep external resources off the network.
 test.beforeEach(async ({ context }) => {
   await context.route('https://**/*', route => route.abort());
@@ -295,10 +305,13 @@ test.describe('Field notes', () => {
 
   test('a dismissed finish cannot be submitted twice and can be retried after failure', async ({ page }) => {
     await seedActiveJob(page, 101);
+    const posts = capturePosts(page);
+    const summary = 'Replaced cable\nVerified uplink';
     let pending;
     await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
     await page.goto('/');
     await page.click('#banner-btn');
+    await page.fill('#finish-note', summary);
     await page.click('#btn-post-finish');
     await expect.poll(() => !!pending).toBe(true);
     await page.click('#btn-cancel-sheet');
@@ -306,11 +319,19 @@ test.describe('Field notes', () => {
     await page.click('#banner-btn');
     await expect(page.locator('#btn-post-finish')).toBeHidden();
     await expect(page.locator('.toast-info')).toContainText(/posting.*#101/i);
+    await page.click('.ticket-card[data-ticket-id="102"]');
+    await page.fill('#field-note-text', 'Ticket 102 draft');
     await pending.fulfill({ status: 400, body: 'Rejected' });
     await expect(page.locator('.toast-error')).toContainText(/failed/i);
+    await expect(page.locator('#field-note-text')).toHaveValue('Ticket 102 draft');
+    await page.click('#btn-back');
     await page.click('#banner-btn');
+    await expect(page.locator('#finish-note')).toBeEditable();
+    expect.soft(await page.inputValue('#finish-note')).toBe(summary);
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: summary })]]);
     await page.click('#btn-post-finish');
     await expect(page.locator('#job-banner')).toBeHidden();
+    expect(posts).toEqual([posts[0], posts[0]]);
   });
 });
 
@@ -571,16 +592,6 @@ test.describe('Saved work and acknowledgments', () => {
     await page.click('#job-actions-container [data-action="checkIn"]');
     await page.click('#job-actions-container [data-action="checkOut"]');
     await page.click('#btn-back');
-  }
-
-  function capturePosts(page) {
-    const posts = [];
-    page.on('request', request => {
-      if (request.url() === 'https://api.test/Actions' && request.method() === 'POST') {
-        posts.push(request.postDataJSON());
-      }
-    });
-    return posts;
   }
 
   async function holdFinish(page) {
@@ -877,6 +888,33 @@ test.describe('Saved work and acknowledgments', () => {
     await pending.fulfill({ json: [{ id: 999 }] });
     await expect(page.locator('#bottom-sheet')).toBeHidden();
     expect(attempted).toBe(posts[0][0].note);
+  });
+
+  test('a rejected custom summary includes later notes without acknowledging omitted work', async ({ page }) => {
+    const posts = capturePosts(page);
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#field-note-text', 'Omitted field note');
+    await page.click('#btn-log-note');
+    await page.click('#job-actions-container [data-action="finishLog"]');
+    await page.fill('#finish-note', 'Custom summary');
+    await page.route('https://api.test/Actions', route => route.fulfill({ status: 400 }), { times: 1 });
+    await page.click('#btn-post-finish');
+    await expect(page.locator('.toast-error')).toContainText('Failed to post');
+    await expect(page.locator('#finish-note')).toBeEditable();
+    await page.click('#btn-cancel-sheet');
+    await page.fill('#field-note-text', 'New work');
+    await page.click('#btn-log-note');
+    expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain('Custom summary');
+    await page.click('#job-actions-container [data-action="finishLog"]');
+    await expect(page.locator('#finish-note')).toHaveValue('Custom summary\nNew work');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    expect(posts.map(([entry]) => entry.note)).toEqual(['Custom summary', 'Custom summary\nNew work']);
+    const log = page.locator('#detail-activity-log');
+    await expect(log).toContainText('Omitted field note');
+    await expect(log).not.toContainText('New work');
   });
 
   for (const [name, identity] of [
