@@ -487,6 +487,58 @@ test.describe('Time entry', () => {
     await expect(page.locator('#set-action-type')).toHaveValue('88');
   });
 
+  test('denied time without a usable action type opens diagnostics and keeps the form', async ({ page }) => {
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '09:30');
+    await page.fill('#te-note', 'Keep for retry');
+    let posts = 0;
+    await page.route('https://api.test/**', route => {
+      if (route.request().method() === 'POST') {
+        posts++;
+        return route.fulfill({ status: 403, body: 'You do not have access' });
+      }
+      if (route.request().url().endsWith('/Ticket/101/ActionTypes')) {
+        return route.fulfill({ json: { count: 0 } });
+      }
+      return route.fulfill({ status: 404, body: 'Unavailable' });
+    });
+    await page.click('#btn-post-time');
+    const sheet = page.locator('#bottom-sheet');
+    await expect(sheet).toContainText('Action Type Discovery Diagnostics');
+    await expect(sheet).toContainText('/Ticket/101/ActionTypes');
+    await expect(sheet).toContainText('"count": 0');
+    await expect(sheet).toContainText('Unavailable');
+    await page.click('#btn-close-diagnostics');
+    await expect(sheet).toBeHidden();
+    await expect(page.locator('#btn-post-time')).toBeEnabled();
+    await expect(page.locator('#te-note')).toHaveValue('Keep for retry');
+    await expect(page.locator('#te-start')).toHaveValue('09:00');
+    expect(posts).toBe(1);
+    await page.click('#btn-back');
+    await expect(page.locator('#tab-settings')).toBeVisible();
+    await expect(page.locator('#set-action-type')).toHaveValue('2');
+  });
+
+  test('a manual posting failure allows an explicit retry without action type discovery', async ({ page }) => {
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '09:30');
+    await page.fill('#te-note', 'Original entry');
+    const requests = [];
+    await page.route('https://api.test/**', route => {
+      requests.push([route.request().method(), new URL(route.request().url()).pathname]);
+      if (requests.length === 1) return route.fulfill({ status: 500, body: 'Rejected' });
+      return route.fallback();
+    });
+    await page.click('#btn-post-time');
+    await expect(page.locator('.toast-error')).toContainText('Rejected');
+    await expect(page.locator('#te-note')).toHaveValue('Original entry');
+    await expect(page.locator('#btn-post-time')).toBeEnabled();
+    expect(requests).toEqual([['POST', '/Actions']]);
+    await page.press('#btn-post-time', 'Enter');
+    await expect(page.locator('.toast-success')).toContainText('#101');
+    expect(requests).toEqual([['POST', '/Actions'], ['POST', '/Actions']]);
+  });
+
   test('autofill populates times from a completed job', async ({ page }) => {
     await seedActiveJob(page);
     await page.reload();
@@ -666,7 +718,7 @@ test.describe('Saved work and acknowledgments', () => {
     });
   }
 
-  test('an unchanged autofill uses the original tracker interval after midnight', async ({ page }) => {
+  test('an unchanged autofill uses the original tracker interval after midnight', async ({ page, context }) => {
     const posts = capturePosts(page);
     await page.clock.setFixedTime(new Date('2025-01-01T14:00:55Z'));
     await page.goto('/');
@@ -674,6 +726,14 @@ test.describe('Saved work and acknowledgments', () => {
     await page.click('#job-actions-container [data-action="checkIn"]');
     await page.clock.setFixedTime(new Date('2025-01-01T14:15:03Z'));
     await page.click('#job-actions-container [data-action="checkOut"]');
+    // Earlier scoped jobs kept notes only in their log, without individual IDs.
+    await page.evaluate(key => {
+      const job = JSON.parse(localStorage[key]);
+      job.log.push({ type: 'note', ts: new Date().toISOString(), text: 'Previously saved' });
+      localStorage[key] = JSON.stringify(job);
+    }, MOCK_JOB);
+    await page.reload();
+    await page.click('.ticket-card[data-ticket-id="101"]');
     await page.fill('#field-note-text', 'Keep in activity');
     await page.click('#btn-log-note');
     await page.clock.setFixedTime(new Date('2025-01-02T14:20:00Z'));
@@ -682,6 +742,93 @@ test.describe('Saved work and acknowledgments', () => {
     await expect(page.locator('.toast-success').last()).toContainText('14 min');
     await expect(page.locator('#detail-activity-log')).toContainText('Keep in activity');
     expect(posts[0][0]).toMatchObject({ startdatetime: '2025-01-01T14:00:55.000Z', timetaken: 14 });
+    await page.click('#btn-back');
+    await checkOut(page, 102);
+    const fresh = await openSession(context);
+    await fresh.click('.ticket-card[data-ticket-id="101"]');
+    await expect(fresh.locator('#detail-activity-log')).toContainText('Keep in activity');
+    await expect(fresh.locator('#detail-activity-log .act-text')).toHaveText(['Previously saved', 'Keep in activity']);
+  });
+
+  for (const flow of ['finish', 'autofill']) {
+    test(flow + ' keeps unsent ticket notes after midnight and a replacement job', async ({ page, context }) => {
+      const posts = capturePosts(context);
+      await page.clock.setFixedTime(new Date(2025, 0, 1, 23, 59, 52));
+      await seedActiveJob(page);
+      await page.goto('/');
+      await page.click('.ticket-card[data-ticket-id="101"]');
+      await page.fill('#field-note-text', 'Logged before posting');
+      await page.click('#btn-log-note');
+      let pending;
+      if (flow === 'finish') {
+        await page.click('#btn-back');
+        pending = await holdFinish(page);
+      } else {
+        await page.click('#btn-autofill');
+        await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
+        await page.press('#btn-post-time', 'Enter');
+        await expect.poll(() => !!pending).toBe(true);
+      }
+
+      await page.clock.setFixedTime(new Date(2025, 0, 1, 23, 59, 55));
+      const other = await openSession(context);
+      await other.click('.ticket-card[data-ticket-id="101"]');
+      await other.fill('#field-note-text', 'Saved just before midnight');
+      await other.click('#btn-log-note');
+      await expect(other.locator('#detail-activity-log')).toContainText('Saved just before midnight');
+      await page.clock.setFixedTime(new Date(2025, 0, 2, 0, 0, 2));
+      await pending.fulfill({ json: [{ ticket_id: 101 }] });
+      await expect(page.locator('#job-banner')).toBeHidden();
+      if (flow === 'autofill') await page.click('#btn-back');
+      await checkOut(page, 102);
+
+      const fresh = await openSession(context);
+      await expect(fresh.locator('#banner-id')).toHaveText('#102');
+      await fresh.click('#banner-btn');
+      await expect(fresh.locator('#finish-note')).toHaveValue('Job started for #102');
+      await fresh.click('#btn-cancel-sheet');
+      await fresh.click('.ticket-card[data-ticket-id="101"]');
+      const log = fresh.locator('#detail-activity-log');
+      await expect(log).toContainText('Saved just before midnight');
+      if (flow === 'autofill') await expect(log).toContainText('Logged before posting');
+      else await expect(log).not.toContainText('Logged before posting');
+      await expect(fresh.locator('#job-actions-container [data-action="finishLog"]')).toHaveCount(0);
+      const note = flow === 'finish' ? 'Logged before posting' : '';
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 15, note })]]);
+      const unrelated = await openSession(context, { tenant: 'another' });
+      await unrelated.click('.ticket-card[data-ticket-id="101"]');
+      await expect(unrelated.locator('#detail-activity-log')).toContainText('No activity yet');
+    });
+  }
+
+  test('autofill keeps photo drafts with their ticket when the next job starts', async ({ page }) => {
+    await page.clock.setFixedTime(new Date(2025, 0, 1, 10, 30));
+    await seedActiveJob(page);
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.setInputFiles('#photo-input', {
+      name: 'rack.png', mimeType: 'image/png',
+      buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    });
+    await expect(page.locator('#photo-grid img')).toHaveCount(1);
+    await page.press('#btn-autofill', 'Enter');
+    await page.press('#btn-post-time', 'Enter');
+    await expect(page.locator('#job-banner')).toBeHidden();
+    await page.click('#btn-back');
+    await page.click('.ticket-card[data-ticket-id="102"]');
+    await expect(page.locator('#btn-add-photo')).toBeVisible();
+    await expect(page.locator('#photo-grid img')).toHaveCount(0);
+    await page.click('#job-actions-container [data-action="checkIn"]');
+    await page.click('#job-actions-container [data-action="checkOut"]');
+    await page.click('#job-actions-container [data-action="finishLog"]');
+    const photos = page.locator('.summary-row').filter({ hasText: 'Photos' });
+    await expect(photos.locator('.summary-val')).toHaveText('0');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    await page.click('#btn-back');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await expect(page.locator('#photo-grid img')).toHaveAttribute('alt', 'rack.png');
+    expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain('data:image/');
   });
 
   test('a delayed finish protects the submitted note until the reply', async ({ page }) => {
