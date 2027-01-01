@@ -6,6 +6,14 @@ const {
   mockHaloAPI,
 } = require('./helpers');
 
+// The page mocks below handle Halo and OAuth. Keep external resources off the network.
+test.beforeEach(async ({ context }) => {
+  await context.route('https://**/*', route => route.abort());
+  await context.route('https://auth.test/**', route => route.fulfill({ status: 204 }));
+  await context.route('https://fonts.googleapis.com/**', route =>
+    route.fulfill({ contentType: 'text/css', body: '' }));
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // First run — config screen
 // ─────────────────────────────────────────────────────────────────────────────
@@ -223,7 +231,7 @@ test.describe('Time entry', () => {
         postedBody = JSON.parse(route.request().postData());
         return route.fulfill({ status: 200, json: [{ id: 999 }] });
       }
-      return route.continue();
+      return route.fallback();
     });
 
     await page.fill('#te-start', '09:00');
@@ -249,7 +257,6 @@ test.describe('Time entry', () => {
   });
 
   test('autofill populates times from a completed job', async ({ page }) => {
-    // seedActiveJob adds fo_job to localStorage on top of what beforeEach seeded
     await seedActiveJob(page);
     await page.reload();
     await page.locator('.ticket-card').first().click();
@@ -258,6 +265,214 @@ test.describe('Time entry', () => {
     const end = await page.inputValue('#te-end');
     expect(start).toBeTruthy();
     expect(end).toBeTruthy();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ticket ownership and time posting
+// ─────────────────────────────────────────────────────────────────────────────
+test.describe('Ticket ownership', () => {
+  test.beforeEach(async ({ page }) => {
+    await seedAuth(page);
+    await mockHaloAPI(page);
+  });
+
+  function capturePosts(page) {
+    const posts = [];
+    page.on('request', request => {
+      if (request.url() === 'https://api.test/Actions' && request.method() === 'POST') {
+        posts.push(request.postDataJSON());
+      }
+    });
+    return posts;
+  }
+
+  async function fillTime(page, note) {
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '10:00');
+    await page.fill('#te-note', note);
+  }
+
+  async function finishJob(page) {
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.click('#job-actions-container [data-action="checkIn"]');
+    await page.click('#job-actions-container [data-action="checkOut"]');
+    await page.click('#btn-back');
+  }
+
+  test('a second ticket cannot see or add notes to the active job', async ({ page }) => {
+    const posts = capturePosts(page);
+    await page.goto('/');
+    await finishJob(page);
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#field-note-text', 'Rack 101');
+    await page.click('#btn-log-note');
+    await page.click('#btn-back');
+    await page.click('.ticket-card[data-ticket-id="102"]');
+    await page.fill('#field-note-text', 'Printer 102');
+    await page.click('#btn-log-note');
+    const activity = await page.locator('#detail-activity-log').innerText();
+    const draft = await page.inputValue('#field-note-text');
+    await page.click('#btn-back');
+    await page.click('#banner-btn');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    expect(posts).toEqual([[expect.objectContaining({
+      ticket_id: 101, note: 'Job started for #101\nRack 101', timetaken: 1,
+    })]]);
+    expect(activity).toContain('No activity yet');
+    expect(draft).toBe('Printer 102');
+    expect(await page.evaluate(() => localStorage.getItem('fo_today'))).not.toContain('Printer 102');
+  });
+
+  test('late details cannot bind a previous ticket to the visible form', async ({ page }) => {
+    const posts = capturePosts(page);
+    let firstClient;
+    await page.route('https://api.test/Client/10', route => { firstClient = route; });
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await expect.poll(() => !!firstClient).toBe(true);
+    await page.click('#btn-back');
+    await page.click('.ticket-card[data-ticket-id="102"]');
+    await expect(page.locator('#te-note')).toBeVisible();
+    const finished = page.waitForEvent('requestfinished', r => r.url().endsWith('/Client/10'));
+    await firstClient.fulfill({ json: { name: 'Client 101' } });
+    await finished;
+    await expect(page.locator('#detail-tid')).toHaveText('#102');
+    await fillTime(page, 'Printer 102');
+    await page.click('#btn-post-time');
+    await expect(page.locator('.toast-success')).toContainText(/posted/i);
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 102, note: 'Printer 102' })]]);
+    await expect(page.locator('#detail-body')).not.toContainText('Client 101');
+  });
+
+  test('a delayed acknowledgment leaves the next ticket draft intact', async ({ page }) => {
+    const posts = capturePosts(page);
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; });
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await fillTime(page, 'Rack 101');
+    await page.click('#btn-post-time');
+    await expect(page.locator('#btn-post-time')).toBeDisabled();
+    await page.click('#btn-back');
+    await page.click('.ticket-card[data-ticket-id="102"]');
+    await fillTime(page, 'Printer 102');
+    await pending.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('.toast-success')).toContainText(/posted/i);
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Rack 101' })]]);
+    expect(await page.inputValue('#te-note')).toBe('Printer 102');
+    expect(await page.inputValue('#te-start')).toBe('09:00');
+  });
+
+  for (const [flow, operation] of [['manual', 'setItem'], ['finish', 'setItem'], ['finish', 'removeItem']]) {
+    test(flow + ' time stays posted when localStorage.' + operation + ' fails', async ({ page }) => {
+      const posts = capturePosts(page);
+      await page.goto('/');
+      const manual = flow === 'manual';
+      if (manual) {
+        await page.click('.ticket-card[data-ticket-id="101"]');
+        await fillTime(page, 'Rack 101');
+      } else {
+        await finishJob(page);
+        await page.click('#banner-btn');
+        await page.fill('#finish-note', 'Rack 101');
+      }
+      await page.evaluate(operation => {
+        const original = Storage.prototype[operation];
+        Storage.prototype[operation] = function (...args) {
+          if (this === localStorage) throw new DOMException('Unavailable', 'SecurityError');
+          return original.apply(this, args);
+        };
+      }, operation);
+      const submit = page.locator(manual ? '#btn-post-time' : '#btn-post-finish');
+      await submit.click();
+      await expect(page.locator('.toast').last()).toContainText(/posted|failed/i);
+      if (await submit.isVisible() && await submit.isEnabled()) {
+        // Repeat immediately, even if the notification covers the button.
+        await submit.evaluate(button => button.click());
+        await expect(page.locator('.toast')).toHaveCount(2);
+      }
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, note: 'Rack 101' })]]);
+      await expect(page.locator('.toast-warning').first()).toContainText(/posted.*local/i);
+      await expect(page.locator('.toast-error')).toHaveCount(0);
+      if (manual) {
+        await expect(page.locator('#te-start')).toHaveValue('');
+        await expect(page.locator('#te-note')).toHaveValue('');
+      } else {
+        await expect(page.locator('#bottom-sheet')).toBeHidden();
+        await expect(page.locator('#job-banner')).toBeHidden();
+        await page.reload();
+        await expect(page.locator('.ticket-card').first()).toBeVisible();
+        await expect(page.locator('#job-banner')).toBeHidden();
+      }
+    });
+  }
+
+  for (const [name, identity] of [
+    ['a different agent', { agentId: 99 }],
+    ['an unresolved agent', { agentId: null }],
+    ['a different tenant', { tenant: 'other' }],
+  ]) {
+    test('a saved job cannot be posted by ' + name, async ({ page, context }) => {
+      await page.goto('/');
+      await finishJob(page);
+      const other = await context.newPage();
+      await seedAuth(other, identity);
+      await mockHaloAPI(other);
+      const posts = capturePosts(other);
+      await other.goto('/');
+      await expect(other.locator('.ticket-card').first()).toBeVisible();
+      if (await other.locator('#job-banner').isVisible()) {
+        await other.click('#banner-btn');
+        await other.click('#btn-post-finish');
+        await expect(other.locator('.toast').last()).toBeVisible();
+      }
+      expect(posts).toEqual([]);
+      await expect(other.locator('#job-banner')).toBeHidden();
+      await page.reload();
+      await expect(page.locator('#banner-id')).toHaveText('#101');
+      await expect(page.locator('#banner-btn')).toHaveText('Finish & Log');
+    });
+  }
+
+  test('a tab-only job cannot follow a changed tenant', async ({ context }) => {
+    const other = await context.newPage();
+    await seedAuth(other, { agentId: null });
+    await mockHaloAPI(other);
+    await other.goto('/');
+    await finishJob(other);
+    await other.click('.nav-btn[data-tab="settings"]');
+    await other.fill('#set-tenant', 'other');
+    await other.click('#btn-save-settings');
+    await expect(other.locator('.toast-warning').last()).toContainText('Finish the job');
+    expect(await other.evaluate(() => JSON.parse(localStorage.getItem('fo_config')).tenant)).toBe('testco');
+  });
+
+  test('an ownerless legacy job is preserved without offering to post it', async ({ page }) => {
+    await seedActiveJob(page, 101, true);
+    await page.goto('/');
+    await expect(page.locator('.ticket-card').first()).toBeVisible();
+    expect(await page.locator('#job-banner').isVisible()).toBe(false);
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('fo_job')).ticketId)).toBe(101);
+  });
+
+  test('a rejected finish keeps the job and permits one intentional retry', async ({ page }) => {
+    const posts = capturePosts(page);
+    await page.route('https://api.test/Actions', route =>
+      route.fulfill({ status: 400, body: 'Invalid action' }), { times: 1 });
+    await page.goto('/');
+    await finishJob(page);
+    await page.click('#banner-btn');
+    await page.fill('#finish-note', 'Rack 101');
+    await page.click('#btn-post-finish');
+    await expect(page.locator('.toast-error')).toContainText(/failed to post/i);
+    await expect(page.locator('#finish-note')).toHaveValue('Rack 101');
+    expect(posts).toHaveLength(1);
+    await page.click('#btn-post-finish');
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    expect(posts).toEqual([posts[0], posts[0]]);
+    expect(posts[0]).toMatchObject([{ ticket_id: 101, note: 'Rack 101' }]);
   });
 });
 

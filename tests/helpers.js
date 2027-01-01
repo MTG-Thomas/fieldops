@@ -5,7 +5,7 @@
  * never touch the real HaloPSA instance.
  *
  * Storage layout (matches the app):
- *   localStorage  — fo_config, fo_job, fo_today, fo_date
+ *   localStorage  — fo_config, fo_job:<owner>, fo_today, fo_date
  *   sessionStorage — fo_auth, fo_pkce_v
  */
 
@@ -82,17 +82,17 @@ async function seedConfig(page) {
  * Seed config + valid auth token — app will show the main screen.
  * NOTE: auth lives in sessionStorage (not localStorage) per the app's design.
  */
-async function seedAuth(page) {
-  await page.addInitScript((cfg) => {
+async function seedAuth(page, { tenant = MOCK_CONFIG.tenant, agentId = 37 } = {}) {
+  await page.addInitScript(({ cfg, agentId }) => {
     localStorage.setItem('fo_config', JSON.stringify(cfg));
     sessionStorage.setItem('fo_auth', JSON.stringify({
       access_token: 'mock-token',
       refresh_token: null,
       expires_at: Date.now() + 3_600_000,
-      agent_id: 37,
+      agent_id: agentId,
       agent_name: 'Thomas',
     }));
-  }, MOCK_CONFIG);
+  }, { cfg: { ...MOCK_CONFIG, tenant }, agentId });
 }
 
 /**
@@ -100,9 +100,12 @@ async function seedAuth(page) {
  * Call this AFTER seedAuth() to add a job on top of existing auth state.
  * @param {import('@playwright/test').Page} page
  * @param {number} ticketId
+ * @param {boolean} legacy Seed old, unowned storage for upgrade tests.
  */
-async function seedActiveJob(page, ticketId = 101) {
-  await page.addInitScript((id) => {
+async function seedActiveJob(page, ticketId = 101, legacy = false) {
+  const { tenant, resourceServer, agentId } = MOCK_CONFIG;
+  const key = legacy ? 'fo_job' : 'fo_job:' + JSON.stringify([tenant, resourceServer, String(agentId)]);
+  await page.addInitScript(({ id, key }) => {
     const now = Date.now();
     const job = {
       ticketId: id,
@@ -114,8 +117,8 @@ async function seedActiveJob(page, ticketId = 101) {
       onsiteGPS:    null,
       log:          [],
     };
-    localStorage.setItem('fo_job', JSON.stringify(job));
-  }, ticketId);
+    localStorage.setItem(key, JSON.stringify(job));
+  }, { id: ticketId, key });
 }
 
 /**
