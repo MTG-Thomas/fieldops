@@ -1951,18 +1951,19 @@ function isCurrentAccount(source) {
 }
 
 // Once Halo accepts time, a local failure must never invite another POST.
-function recordPostedTime(submitted, saved, sentNotes = null) {
+function recordPostedTime(submitted, receiptSaved, sentNotes = null) {
   if (!submitted.owner && !isCurrentAccount(submitted)) return;
   const { ticketId, minutes } = submitted;
   const finished = sentNotes !== null;
-  if (finished && !acknowledgeNotes(submitted, sentNotes)) saved = false;
+  const notesSaved = !finished || acknowledgeNotes(submitted, sentNotes);
   const label = finished ? 'Job finished & logged' : 'Time entry posted';
   const duration = formatDuration(minutes);
+  let activitySaved = true;
   try { addTodayEntry('note', `${label} — #${ticketId} (${duration})`, ticketId, minutes, submitted); }
-  catch { saved = false; }
+  catch { activitySaved = false; }
   if (!isCurrentAccount(submitted)) return;
   const message = `Time entry posted for #${ticketId}`;
-  if (saved) showToast(finished ? message : `${message}: ${duration}`, 'success');
+  if (receiptSaved && notesSaved && activitySaved) showToast(finished ? message : `${message}: ${duration}`, 'success');
   else showToast(message + '. Local records may be out of date. Do not repost.', 'warning');
 }
 
