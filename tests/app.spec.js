@@ -590,13 +590,14 @@ test.describe('Saved work and acknowledgments', () => {
     });
   }
 
-  test('a manual acknowledgment leaves edits made after submission intact', async ({ page }) => {
+  test('an edited manual note cannot replay accepted time', async ({ page }) => {
+    const posts = capturePosts(page);
     let pending;
-    await page.route('https://api.test/Actions', route => { pending = route; });
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
     await page.goto('/');
     await page.click('.ticket-card[data-ticket-id="101"]');
     await page.fill('#te-start', '09:00');
-    await page.fill('#te-end', '10:00');
+    await page.fill('#te-end', '09:15');
     await page.fill('#te-note', 'Submitted');
     await page.click('#btn-post-time');
     await expect.poll(() => !!pending).toBe(true);
@@ -604,6 +605,97 @@ test.describe('Saved work and acknowledgments', () => {
     await pending.fulfill({ json: [{ id: 999 }] });
     await expect(page.locator('.toast-success')).toContainText('#101');
     await expect(page.locator('#te-note')).toHaveValue('Next draft');
+    await page.press('#btn-post-time', 'Enter');
+    await expect(page.locator('.toast-warning')).toContainText(/start and end/i);
+    expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 15, note: 'Submitted' })]]);
+    await expect(page.locator('#te-start')).toHaveValue('');
+    await expect(page.locator('#te-end')).toHaveValue('');
+    await expect(page.locator('#te-note')).toHaveValue('Next draft');
+  });
+
+  test('changing the interval during a manual post keeps the next entry', async ({ page }) => {
+    let pending;
+    await page.route('https://api.test/Actions', route => { pending = route; }, { times: 1 });
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.fill('#te-start', '09:00');
+    await page.fill('#te-end', '09:15');
+    await page.click('#btn-post-time');
+    await expect.poll(() => !!pending).toBe(true);
+    await page.fill('#te-end', '09:30');
+    await page.fill('#te-note', 'Updated interval');
+    await pending.fulfill({ status: 204 });
+    await expect(page.locator('.toast-success')).toContainText('#101');
+    await expect(page.locator('#te-start')).toHaveValue('09:00');
+    await expect(page.locator('#te-end')).toHaveValue('09:30');
+    await expect(page.locator('#te-note')).toHaveValue('Updated interval');
+  });
+
+  for (const first of ['finish', 'autofill']) {
+    test(first + ' acceptance blocks the other form for the same autofilled interval', async ({ page, context }) => {
+      const posts = capturePosts(context);
+      await page.clock.setFixedTime(new Date('2025-01-01T14:20:00Z'));
+      await seedActiveJob(page);
+      await page.goto('/');
+      const manual = await openSession(context);
+      await manual.click('.ticket-card[data-ticket-id="101"]');
+      await manual.click('#btn-autofill');
+      await page.click('#banner-btn');
+      if (first === 'finish') {
+        await page.click('#btn-post-finish');
+        await expect(page.locator('#bottom-sheet')).toBeHidden();
+        await manual.press('#btn-post-time', 'Enter');
+        await expect(manual.locator('.toast-warning')).toContainText(/reload/i);
+      } else {
+        await manual.press('#btn-post-time', 'Enter');
+        await expect(manual.locator('.toast-success')).toContainText('#101');
+        await page.click('#btn-post-finish');
+        await expect(page.locator('.toast-warning')).toContainText(/reload/i);
+      }
+      expect(posts).toEqual([[expect.objectContaining({ ticket_id: 101, timetaken: 15, billable: true })]]);
+      if (first === 'finish') {
+        await manual.fill('#te-start', '11:00');
+        await manual.fill('#te-end', '11:30');
+        await manual.press('#btn-post-time', 'Enter');
+        await expect(manual.locator('.toast-success')).toContainText('#101');
+        expect(posts).toHaveLength(2);
+        expect(posts[1][0]).toMatchObject({ ticket_id: 101, timetaken: 30 });
+      }
+      const fresh = await openSession(context);
+      await expect(fresh.locator('#job-banner')).toBeHidden();
+    });
+  }
+
+  test('an unchanged autofill uses the original tracker interval after midnight', async ({ page }) => {
+    const posts = capturePosts(page);
+    await page.clock.setFixedTime(new Date('2025-01-01T14:00:55Z'));
+    await page.goto('/');
+    await page.click('.ticket-card[data-ticket-id="101"]');
+    await page.click('#job-actions-container [data-action="checkIn"]');
+    await page.clock.setFixedTime(new Date('2025-01-01T14:15:03Z'));
+    await page.click('#job-actions-container [data-action="checkOut"]');
+    await page.fill('#field-note-text', 'Keep in activity');
+    await page.click('#btn-log-note');
+    await page.clock.setFixedTime(new Date('2025-01-02T14:20:00Z'));
+    await page.click('#btn-autofill');
+    await page.press('#btn-post-time', 'Enter');
+    await expect(page.locator('.toast-success').last()).toContainText('14 min');
+    await expect(page.locator('#detail-activity-log')).toContainText('Keep in activity');
+    expect(posts[0][0]).toMatchObject({ startdatetime: '2025-01-01T14:00:55.000Z', timetaken: 14 });
+  });
+
+  test('a delayed finish protects the submitted note until the reply', async ({ page }) => {
+    const posts = capturePosts(page);
+    await page.goto('/');
+    await checkOut(page);
+    const pending = await holdFinish(page);
+    await expect(page.locator('#finish-note')).not.toBeEditable();
+    await page.focus('#finish-note');
+    await page.keyboard.type('Late edit');
+    const attempted = await page.inputValue('#finish-note');
+    await pending.fulfill({ json: [{ id: 999 }] });
+    await expect(page.locator('#bottom-sheet')).toBeHidden();
+    expect(attempted).toBe(posts[0][0].note);
   });
 
   for (const [name, identity] of [
@@ -794,6 +886,8 @@ test.describe('Saved work and acknowledgments', () => {
 
   for (const [name, reply] of [
     ['wrong ticket', { json: [{ id: 999, ticket_id: 102 }] }],
+    ['mixed-case JSON', { contentType: 'Application/JSON; charset=utf-8', body: '[{"ticket_id":102}]' }],
+    ['problem JSON', { contentType: 'application/problem+json; charset=UTF-8', body: '{"success":false}' }],
     ['error object', { json: { error: 'Action rejected' } }],
     ['validation errors', { json: { errors: { note: ['Invalid note'] } } }],
     ['failed result', { json: [{ success: false }] }],
@@ -814,6 +908,7 @@ test.describe('Saved work and acknowledgments', () => {
       expect(await page.evaluate(key => localStorage[key], MOCK_JOB)).toBe(before);
       expect(await page.evaluate(key => localStorage.getItem(key), MOCK_RECEIPTS)).toBeNull();
       await expect(page.locator('#finish-note')).toHaveValue('Keep until accepted');
+      await expect(page.locator('#finish-note')).toBeEditable();
       await expect(page.locator('#btn-post-finish')).toBeEnabled();
       await page.locator('#btn-post-finish').press('Enter');
       await expect(page.locator('#bottom-sheet')).toBeHidden();

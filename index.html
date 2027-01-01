@@ -1340,6 +1340,15 @@ function jobInterval(job) {
   return JSON.stringify([job.ticketId, job.onsiteStart, job.onsiteEnd]);
 }
 
+// Both ways of posting a completed visit must bill the interval named by its receipt.
+function trackerEntry(job, minutes = minutesBetween(job.onsiteStart, job.onsiteEnd)) {
+  return {
+    receipt: workKey(SK.POSTED_JOBS), interval: jobInterval(job),
+    startDatetime: job.onsiteStart || job.travelStart || new Date().toISOString(),
+    minutes: Math.max(1, minutes),
+  };
+}
+
 function postedIntervals(key) {
   return JSON.parse(localStorage.getItem(key)) || [];
 }
@@ -1375,9 +1384,10 @@ function sameJobRevision(saved, expected) {
   return saved.revision && saved.revision === expected.revision && saved.ticketId === expected.ticketId;
 }
 
-function jobIsCurrent() {
+function jobIsCurrent(job = S.activeJob) {
   try {
-    if (S.owner === workOwner() && (!S.owner || sameJobRevision(loadSavedWork().activeJob, S.activeJob))) return true;
+    if (job === S.activeJob && S.owner === workOwner() &&
+        (!S.owner || sameJobRevision(loadSavedWork().activeJob, job))) return true;
   } catch { /* Cannot confirm which job is saved. */ }
   showToast('Saved job changed or unavailable. Reload before continuing.', 'warning');
   return false;
@@ -1671,8 +1681,8 @@ async function apiRequest(path, options = {}) {
   }
 
   if (resp.status === 204) return null;
-  const contentType = resp.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) return resp.json();
+  const mediaType = (resp.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+  if (mediaType === 'application/json' || mediaType.endsWith('+json')) return resp.json();
   return resp.text();
 }
 
@@ -2331,28 +2341,30 @@ function bindDetailEvents(ticket, client, site) {
     showToast('Note logged', 'success');
   });
 
-  // Autofill time entry from tracker
+  // Keep the source of a completed visit with this form, including after another tab finishes it.
+  let autofill;
   document.getElementById('btn-autofill')?.addEventListener('click', () => {
     if (!S.activeJob || S.activeJob.ticketId !== ticket.id) { showToast('No tracker data for this ticket', 'warning'); return; }
     if (!jobIsCurrent()) return;
     const j = S.activeJob;
-    const startTs = j.onsiteStart || j.travelStart;
-    const endTs   = j.onsiteEnd   || j.travelEnd;
-    if (startTs) document.getElementById('te-start').value = timeLocal(startTs);
-    if (endTs)   document.getElementById('te-end').value   = timeLocal(endTs);
-    if (startTs && endTs)  showToast('Time fields populated', 'info');
-    else if (startTs)      showToast('Start time filled — enter end time manually', 'info');
-    else                   showToast('No tracked time to fill', 'warning');
+    const start = timeLocal(j.onsiteStart || j.travelStart);
+    const end = timeLocal(j.onsiteEnd || j.travelEnd);
+    if (start) document.getElementById('te-start').value = start;
+    if (end) document.getElementById('te-end').value = end;
+    autofill = j.onsiteStart && j.onsiteEnd ? { job: j, start, end, ...trackerEntry(j) } : null;
+    if (start && end) showToast('Time fields populated', 'info');
+    else if (start) showToast('Start time filled — enter end time manually', 'info');
+    else showToast('No tracked time to fill', 'warning');
   });
 
   // Post time entry
-  document.getElementById('btn-post-time')?.addEventListener('click', () => postTimeFromForm(ticket));
+  document.getElementById('btn-post-time')?.addEventListener('click', () => postTimeFromForm(ticket, autofill));
 
   // Photo events (initial bind — renderPhotos() rebinds on each update)
   bindPhotoEvents();
 }
 
-async function postTimeFromForm(ticket) {
+async function postTimeFromForm(ticket, autofill) {
   const revision = S.detailRevision;
   const owner = S.owner;
   const startVal = document.getElementById('te-start')?.value;
@@ -2361,15 +2373,20 @@ async function postTimeFromForm(ticket) {
 
   if (!startVal || !endVal) { showToast('Please enter start and end times', 'warning'); return; }
 
+  const tracked = autofill?.start === startVal && autofill.end === endVal ? autofill : null;
+  if (tracked && (warnIfFinishing() || !jobIsCurrent(tracked.job))) return;
+
   const [sh, sm] = startVal.split(':').map(Number);
   const [eh, em] = endVal.split(':').map(Number);
-  const totalMins = (eh * 60 + em) - (sh * 60 + sm);
-  if (totalMins <= 0) { showToast('End time must be after start time', 'warning'); return; }
+  const formMins = (eh * 60 + em) - (sh * 60 + sm);
+  if (formMins <= 0) { showToast('End time must be after start time', 'warning'); return; }
 
-  const today  = new Date();
-  const startDt = new Date(today.getFullYear(), today.getMonth(), today.getDate(), sh, sm).toISOString();
+  const today = new Date();
+  const totalMins = tracked?.minutes ?? formMins;
+  const startDt = tracked?.startDatetime ?? new Date(today.getFullYear(), today.getMonth(), today.getDate(), sh, sm).toISOString();
 
   const btn = document.getElementById('btn-post-time');
+  if (tracked) S.finishingJob = tracked.job;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
@@ -2435,16 +2452,21 @@ async function postTimeFromForm(ticket) {
     }
     return;
   } finally {
+    if (tracked) S.finishingJob = null;
     btn.disabled = false;
     btn.textContent = 'Post to Halo';
   }
-  recordPostedTime({ owner, ticketId: ticket.id, minutes: totalMins });
+  // Manual posting does not send the field log. Keep it readable alongside the receipt.
+  const saved = !tracked?.receipt || savePostedInterval(tracked.receipt, tracked.interval);
+  recordPostedTime({ owner, ticketId: ticket.id, minutes: totalMins }, false, saved);
+  if (tracked && tracked.job === S.activeJob) retireActiveJob();
   if (revision !== S.detailRevision) return;
   const start = document.getElementById('te-start');
   const end = document.getElementById('te-end');
   const notes = document.getElementById('te-note');
-  if (start.value === startVal && end.value === endVal && notes.value === note) {
-    start.value = end.value = notes.value = '';
+  if (start.value === startVal && end.value === endVal) {
+    start.value = end.value = '';
+    if (notes.value === note) notes.value = '';
   }
 }
 
@@ -2668,19 +2690,20 @@ async function submitFinishLog(job, onMins) {
   if (job !== S.activeJob || warnIfFinishing() || !jobIsCurrent()) return;
   const submitted = {
     owner: S.owner, key: workKey(SK.ACTIVE_JOB), revision: job.revision,
-    receipt: workKey(SK.POSTED_JOBS), interval: jobInterval(job),
-    ticketId: job.ticketId, minutes: Math.max(1, onMins),
+    ticketId: job.ticketId, ...trackerEntry(job, onMins),
   };
-  const note   = document.getElementById('finish-note')?.value || '';
-  const startDt = job.onsiteStart || job.travelStart || new Date().toISOString();
+  const note = document.getElementById('finish-note');
   const btn    = document.getElementById('btn-post-finish');
   S.finishingJob = job;
+  note.readOnly = true;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Posting…';
 
   try {
-    await postTimeEntry({ ticketId: submitted.ticketId, minutes: submitted.minutes, startDatetime: startDt, note });
+    const { ticketId, minutes, startDatetime } = submitted;
+    await postTimeEntry({ ticketId, minutes, startDatetime, note: note.value });
   } catch (err) {
+    note.readOnly = false;
     if (btn.closest('.bottom-sheet.open') && String(err.message).includes('You do not have access')) {
       showToast('Posting failed: you do not have access to this Action. Open Settings to choose a different Action Type', 'error');
       switchTab('settings');
@@ -2696,8 +2719,13 @@ async function submitFinishLog(job, onMins) {
   const saved = acknowledgeJob(submitted);
   recordPostedTime(submitted, true, saved);
   if (submitted.owner !== S.owner || job !== S.activeJob || submitted.revision !== job.revision) return;
-  S.activeJob = null;
   S.photos = [];
+  retireActiveJob();
+  if (btn.closest('.bottom-sheet.open')) closeSheet();
+}
+
+function retireActiveJob() {
+  S.activeJob = null;
   updateActiveJobBanner();
   renderTicketList();
   // The user may have dismissed the sheet and started a different form.
@@ -2706,7 +2734,6 @@ async function submitFinishLog(job, onMins) {
     rerenderDetailActivity();
     renderPhotos();
   }
-  if (btn.closest('.bottom-sheet.open')) closeSheet();
 }
 
 function openSheet() {
